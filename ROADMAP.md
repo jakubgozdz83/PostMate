@@ -51,7 +51,3 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 *Build on the secured HTTP client; GraphQL is not a prerequisite for OpenAPI or request chaining.*
 
 - [ ] Support queries, mutations, and schema introspection with the same credential and destination policies. For the dedicated GraphQL path, confirm mutations and operations that cannot be established as read-only, regardless of HTTP method. The generic HTTP approval rules still apply to the generic tool.
-
----
-
-💡 **Have an idea or security suggestion?** Feel free to [open an issue](../../issues) or start a discussion!
