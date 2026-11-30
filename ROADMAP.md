@@ -11,7 +11,7 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 - [x] [Define trust boundaries](spec/102_spec-architecture-trust-boundaries.md)
 - [x] [Verify the target MCP host](spec/103_spec-process-verify-target-mcp-host.md)
 - [x] [Deliver one end-to-end read](spec/104_spec-tool-end-to-end-read.md)
-- [ ] [Verify the baseline](spec/105_spec-process-verify-baseline.md)
+- [x] [Verify the baseline](spec/105_spec-process-verify-baseline.md)
 
 **Exit criterion:** The verified MCP host can execute the configured read.
 
