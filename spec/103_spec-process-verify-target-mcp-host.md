@@ -9,7 +9,7 @@ date_created: 2026-11-30
 
 ## Purpose and scope
 
-Define how a host starts and discovers the compiled Model Context Protocol (MCP) skeleton. The target host is Auggie CLI `1.2.3` on Windows. Successful discovery exposes an empty tool list; this specification does not cover API execution.
+Define how a host starts and discovers the compiled Model Context Protocol (MCP) skeleton. The target host is Auggie CLI `1.2.3` on Windows. The discovery checks below run without a configured read endpoint and expect an empty tool list. Discovery and execution with an endpoint are covered by [Deliver one end-to-end read](104_spec-tool-end-to-end-read.md).
 
 ## Host launch contract
 

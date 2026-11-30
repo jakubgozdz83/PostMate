@@ -1,17 +1,38 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import packageMetadata from "../package.json" with { type: "json" };
-import { reportMcpError } from "./node-runtime.mjs";
+import { initializeLocalData, reportMcpError, reportStartupError } from "./node-runtime.mjs";
+import { ReadConfigError, readStartupConfig } from "./read-config.js";
+import { registerReadHandlers } from "./read-tool.js";
 import { serverConfigSchema } from "./schemas.js";
 
-const serverInfo = serverConfigSchema.parse({
-  name: packageMetadata.name,
-  version: packageMetadata.version,
-});
+function start() {
+  try {
+    // Node provides import.meta.url; the TypeScript ES-only lib does not declare it.
+    initializeLocalData((import.meta as { url: string }).url);
+  } catch {
+    reportStartupError("could not initialize the local-data directory");
+    return;
+  }
 
-// Declaring the tools capability makes the SDK answer tools/list even when empty.
-serveStdio(() => new McpServer(serverInfo, { capabilities: { tools: {} } }), {
-  transport: new StdioServerTransport(),
-  legacy: "serve",
-  onerror: reportMcpError,
-});
+  try {
+    const config = readStartupConfig();
+    const serverInfo = serverConfigSchema.parse({
+      name: packageMetadata.name,
+      version: packageMetadata.version,
+    });
+    serveStdio(() => {
+      const server = new McpServer(serverInfo, { capabilities: { tools: {} } });
+      registerReadHandlers(server.server, config);
+      return server;
+    }, {
+      transport: new StdioServerTransport(),
+      legacy: "serve",
+      onerror: reportMcpError,
+    });
+  } catch (error) {
+    reportStartupError(error instanceof ReadConfigError ? error.message : "startup failed");
+  }
+}
+
+start();
