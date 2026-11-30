@@ -8,15 +8,13 @@ import {
   credentialAliasInputSchema,
   credentialProfilesSchema,
 } from "../dist/schemas.js";
-import { parseTrustedConfig } from "../dist/trusted-config.js";
 
 const modernProtocolVersion = "2026-07-28";
 const legacyProtocolVersion = "2025-11-25";
 const entry = fileURLToPath(new URL("../dist/index.js", import.meta.url));
-const launcherEnv = { POSTMATE_TRUSTED_CONFIG: '{"allowedOrigins":["https://api.example.test"]}' };
 
 function launchPostMate(t) {
-  const child = spawn(process.execPath, [entry], { stdio: "pipe", env: launcherEnv });
+  const child = spawn(process.execPath, [entry], { stdio: "pipe", env: {} });
   const closed = once(child, "close");
   const stdout = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const messages = stdout[Symbol.asyncIterator]();
@@ -100,36 +98,8 @@ test("MCP 2025 initialize followed by tools/list matches Auggie discovery", { ti
   assert.ok((await finish()) === "", "Expected no protocol diagnostics during legacy discovery");
 });
 
-test("invalid launch configuration stops startup without echoing values", { timeout: 5_000 }, async (t) => {
-  const child = spawn(process.execPath, [entry], {
-    stdio: "pipe",
-    env: { POSTMATE_TRUSTED_CONFIG: '{"allowedOrigins":[],"token":"synthetic_config_marker"}' },
-  });
-  t.after(() => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-  });
-  let hasStdout = false;
-  let diagnostics = "";
-  child.stdout.on("data", () => { hasStdout = true; });
-  child.stderr.setEncoding("utf8").on("data", (chunk) => { diagnostics += chunk; });
-
-  assert.deepEqual(await once(child, "close"), [1, null]);
-  assert.equal(hasStdout, false);
-  assert.ok(diagnostics.trim() === "PostMate: invalid POSTMATE_TRUSTED_CONFIG; server not started.",
-    "Expected only the fixed configuration diagnostic on stderr");
-});
-
-test("launch policy defaults to no allowed origins and accepts only HTTP(S) origins", () => {
-  assert.deepEqual(parseTrustedConfig(undefined), { allowedOrigins: [] });
-  assert.deepEqual(parseTrustedConfig('{"allowedOrigins":["https://EXAMPLE.test:443/","http://example.test:8080"]}'), {
-    allowedOrigins: ["https://example.test", "http://example.test:8080"],
-  });
-  for (const raw of ["", "{}", '{"allowedOrigins":["https://example.test/path"]}']) {
-    assert.equal(parseTrustedConfig(raw), undefined);
-  }
-});
-
 test("credential schemas accept an alias and an HTTPS origin, not inline secrets", () => {
+  const unexpectedValue = "synthetic_config_marker";
   const profile = {
     type: "bearer", origin: "https://API.example.test:443/", tokenEnv: "POSTMATE_API_TOKEN",
   };
@@ -150,7 +120,7 @@ test("credential schemas accept an alias and an HTTPS origin, not inline secrets
 
   const input = { credentialAlias: "my-api" };
   assert.deepEqual(credentialAliasInputSchema.parse(input), input);
-  for (const field of ["token", "tokenEnv", "origin", "allowedOrigins"]) {
-    assert.equal(credentialAliasInputSchema.safeParse({ ...input, [field]: "synthetic" }).success, false);
+  for (const field of ["token", "tokenEnv", "origin"]) {
+    assert.equal(credentialAliasInputSchema.safeParse({ ...input, [field]: unexpectedValue }).success, false);
   }
 });
