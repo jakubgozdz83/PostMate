@@ -106,7 +106,7 @@ Discard the body of any followed or blocked redirect without adding it to the re
 
 ## End-to-end acceptance checks
 
-Run the compiled PostMate server over MCP `stdio` and use local HTTP fixtures on loopback. Do not call an external API.
+Run the compiled PostMate server over MCP `stdio`. Use only loopback HTTP fixtures for the automated checks and the required Auggie compatibility check. Do not call an external API in those checks; the optional public API smoke check below is separate.
 
 - Start an isolated build from an unrelated working directory outside the build tree, with no `dist/local-data/` directory and no effective `POSTMATE_READ_URL`. Verify that startup creates `local-data/` beside `dist/index.js`, not relative to the working directory, without creating configuration files. Verify that the tool is not listed. Start it again with a test-owned file inside that directory and verify that the file is unchanged.
 - In a separate isolated build, put a test-owned regular file at the `dist/local-data` path. Verify that startup exits unsuccessfully with a sanitized `stderr` diagnostic, emits no MCP output on `stdout`, and leaves the file unchanged.
@@ -151,6 +151,18 @@ Call `prototype_http_get` from Auggie against local fixtures in both scenarios b
 - **Partial read with `isError: true`:** trigger a limit error after the fixture sends headers and part of the body. Verify that the agent can report the actual HTTP `code`, partial `body`, and relevant configuration hints.
 
 `structuredContent` remains the canonical result. If Auggie cannot see the required fields in either scenario, add a single text block in `content` containing the same JSON object serialized from the already-filtered result, as recommended for backwards compatibility by [MCP `2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#structured-content) and [MCP `2025-11-25`](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#structured-content). Verify that parsing the text copy gives the same object as `structuredContent`, and repeat both Auggie checks. Record the Auggie version, the observed behavior, and whether the text copy was needed. If the agent still cannot see the required fields in either scenario, acceptance fails.
+
+### Optional public REST API smoke check
+
+After the required local checks, optionally verify a basic HTTPS read from Auggie against one of the public endpoints below. Set `POSTMATE_READ_URL` in the trusted launch environment and start PostMate. Restart PostMate if you choose a different URL. Invoke `prototype_http_get` without arguments, credentials, or custom request headers. Expect `code: 200`, `error: null`, and `body` containing JSON **as text** with the indicated marker. Do not assert exact formatted JSON or changing values.
+
+| Public API | `POSTMATE_READ_URL` | Expected marker in `body` |
+| --- | --- | --- |
+| [JSONPlaceholder](https://jsonplaceholder.typicode.com/) | <https://jsonplaceholder.typicode.com/todos/1> | Todo with `id: 1` |
+| [PokéAPI](https://pokeapi.co/docs/v2) | <https://pokeapi.co/api/v2/pokemon/ditto> | Pokémon with `name: "ditto"` |
+| [Open-Meteo](https://open-meteo.com/en/docs) (non-commercial use) | <https://api.open-meteo.com/v1/forecast?latitude=52.23&longitude=21.01&current=temperature_2m> | A numeric `current.temperature_2m`, with no fixed temperature |
+
+Record the chosen endpoint and outcome. Keep this manual check out of CI. If the external service or public network is unavailable, record it as skipped; it does not gate acceptance or replace the local checks.
 
 ## Result
 
