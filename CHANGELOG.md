@@ -27,3 +27,7 @@ Notable changes to PostMate are recorded here.
 - Point callers to `headerPolicy` when response header values are disabled for a call.
 - Reject non-HTTP(S) redirect targets before sending a follow-up request, even if the URL reports the same origin as the configured endpoint.
 - Use the SDK's tool listing instead of an always-empty override, so registered tools will appear in MCP discovery.
+
+### Verified
+
+- Completed the Phase 1 baseline on full-ICU Node.js 22.12.0 and 26.13.1: clean install, type-check, build, and all 25 smoke tests passed on both versions.
