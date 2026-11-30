@@ -1,5 +1,5 @@
 # PostMate
-PostMate is a local-first Model Context Protocol (MCP) server that turns your AI agent into a secure, full-featured HTTP & API client directly inside your chat workflow.
+PostMate is a local-first Model Context Protocol (MCP) server that turns your AI agent into a full-featured HTTP & API client directly inside your chat workflow.
 
 ## Development
 
@@ -19,9 +19,7 @@ Configure `node` as the command and the absolute path to `dist/index.js` as its 
 
 ## Trust boundaries
 
-- Set `POSTMATE_TRUSTED_CONFIG` only in launch settings you control. Its value is JSON, for example `{"allowedOrigins":["https://api.example.com"]}`. Entries are exact HTTP(S) origins (scheme, host, and port), not URLs with paths or query strings. An unset variable grants no destinations; an invalid value prevents startup. This setting does not enable HTTP requests yet.
-- MCP tool input, project collections, and imported API specs are request data, not sources of destination permissions or credential bindings. PostMate does not auto-load configuration from the working directory. Credential bindings will come from a user-controlled profile file; tools will accept aliases, never credential values or environment-variable names. Do not put secret values in `POSTMATE_TRUSTED_CONFIG`.
-- `stdout` carries only MCP messages. PostMate reports protocol and startup diagnostics on `stderr` without including raw inputs or exception details.
-- Keeping credentials out of MCP does not isolate them from other processes with the same OS permissions. Use launch settings and a PostMate installation that untrusted workspace automation cannot modify.
+- PostMate does not load application configuration from the working directory or accept it through MCP.
+- `stdout` carries only MCP messages. PostMate reports MCP protocol and transport errors on `stderr` without including raw inputs or exception details.
 
-See [CHANGELOG.md](CHANGELOG.md) for notable changes and [ROADMAP.md](ROADMAP.md) for upcoming work.
+See the [AS-IS documentation](docs/README.md) for the architecture and technology stack, [CHANGELOG.md](CHANGELOG.md) for notable changes, and [ROADMAP.md](ROADMAP.md) for upcoming work.

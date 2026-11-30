@@ -7,7 +7,7 @@ export const serverConfigSchema = z.strictObject({
 
 const credentialAliasSchema = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
 
-export const httpOriginSchema = z.string()
+const httpOriginSchema = z.string()
   // Check the original text before URL normalization can erase paths or whitespace.
   .regex(/^https?:\/\/[^/?#@\\\s\u0000-\u001f\u007f]+\/?$/u)
   .pipe(z.url({ protocol: /^https?$/, normalize: true }))
