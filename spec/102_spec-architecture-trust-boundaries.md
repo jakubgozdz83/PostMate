@@ -9,7 +9,7 @@ date_created: 2026-11-30
 
 ## Purpose and scope
 
-Define what can enter or leave the local Model Context Protocol (MCP) server skeleton and which credential metadata shapes it validates. The skeleton has no registered tools, outbound HTTP path, or credential-loading backend.
+Define the baseline rules for what can enter or leave the local Model Context Protocol (MCP) server and which credential metadata shapes it validates. The [optional read tool](104_spec-tool-end-to-end-read.md) adds an outbound HTTP path without adding a credential-loading backend.
 
 ## Runtime trust boundaries
 
