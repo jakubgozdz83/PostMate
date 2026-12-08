@@ -1,4 +1,5 @@
 import { mkdirSync } from "node:fs";
+import { validateHeaderName, validateHeaderValue } from "node:http";
 import process from "node:process";
 import { TextDecoder } from "node:util";
 
@@ -18,6 +19,17 @@ export function parseReadEndpoint(input) {
     return undefined;
   }
   return URL.parse(input)?.href;
+}
+
+/** @param {string} name @param {string} value */
+export function isValidHttpHeader(name, value) {
+  try {
+    validateHeaderName(name);
+    validateHeaderValue(name, value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function supportsReadEncodings() {

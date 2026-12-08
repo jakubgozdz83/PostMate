@@ -1,25 +1,49 @@
-import { get as httpGet } from "node:http";
-import { get as httpsGet } from "node:https";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { pipeline } from "node:stream/promises";
 import { contentDecoders, decodePartial, textDecoder } from "./read-encoding.mjs";
 
-const redirectStatuses = new Set([301, 302, 303, 307, 308]);
-
-function getResponse(url, signal) {
-  const get = url.protocol === "https:" ? httpsGet : httpGet;
-  return new Promise((resolve, reject) => {
-    const request = get(url, { agent: false, signal }, (response) => {
-      // Abort can arrive after headers but before the body pipeline is installed.
-      response.on("error", () => {});
-      resolve(response);
-    });
-    request.once("upgrade", (response, socket) => {
-      socket.destroy();
-      resolve(response);
-    });
-    request.once("error", reject);
-    request.once("close", () => reject(new Error("HTTP request closed")));
+function startRequest(url, headers, signal, wire) {
+  const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+  const { promise, resolve, reject } = Promise.withResolvers();
+  let upload;
+  const target = wire && { method: wire.method, path: wire.path };
+  const request = send(url, { agent: false, headers, signal, ...target }, (response) => {
+    // Stop queuing upload bytes at final headers, but leave the socket open for the response.
+    if (upload) request.off("drain", upload);
+    // Abort can arrive after headers but before the body pipeline is installed.
+    response.on("error", () => {});
+    resolve(response);
   });
+  request.once("upgrade", (response, socket) => {
+    socket.destroy();
+    resolve(response);
+  });
+  request.once("error", reject);
+  request.once("close", () => reject(new Error("HTTP request closed")));
+
+  const body = wire?.body;
+  if (body?.length) {
+    let offset = 0;
+    upload = () => {
+      if (request.destroyed) return;
+      // Bound the queued writes so an early response can stop a stalled upload.
+      while (offset < body.length) {
+        const end = Math.min(offset + 64 * 1024, body.length);
+        const chunk = body.subarray(offset, end);
+        offset = end;
+        if (!request.write(chunk)) {
+          request.once("drain", upload);
+          return;
+        }
+      }
+      request.end();
+    };
+    upload();
+  } else {
+    request.end();
+  }
+  return { request, response: promise };
 }
 
 function firstFieldValues(rawHeaders) {
@@ -44,35 +68,24 @@ function hasNoBody(code, response) {
     /^0+$/.test(response.headers["content-length"] ?? "");
 }
 
-function redirectTarget(location, current, origin) {
-  if (!location.trim()) return null;
-  const target = URL.parse(location, current);
-  // A blob URL can report the same origin as an HTTP URL without using HTTP.
-  if (!target || (target.protocol !== "http:" && target.protocol !== "https:") ||
-      target.origin !== origin || target.username || target.password ||
-      // The URL parser strips an empty userinfo component such as //@host.
-      /^(?:https?:)?[/\\]{2,}[^/\\?#]*@/i.test(location.trim().replace(/[\t\r\n]/g, ""))) return null;
-  return target;
-}
-
-/** @typedef {"timeout" | "body_limit_exceeded" | "network_error" | "redirect_blocked" | "redirect_limit_exceeded" | "unsupported_charset" | "invalid_utf8" | "invalid_body_encoding"} ReadFailure */
+/** @typedef {"timeout" | "body_limit_exceeded" | "network_error" | "unsupported_charset" | "invalid_utf8" | "invalid_body_encoding"} ReadFailure */
 
 /**
  * @param {string} endpoint
  * @param {import("./read-config.js").ReadOptions} options
- * @param {number} maxRedirects
  * @param {AbortSignal} hostSignal
+ * @param {{method: string, path: string, body?: Uint8Array}} [wire]
  * @returns {Promise<{code: number | null, headerValues: [string, string][] | null, body: string | null, responseTimeMs: number, failure: ReadFailure | null}>}
  */
-export async function readHttp(endpoint, options, maxRedirects, hostSignal) {
+export async function readHttp(endpoint, options, hostSignal, wire) {
   hostSignal.throwIfAborted();
-  let url = new URL(endpoint);
-  const origin = url.origin;
+  const url = new URL(endpoint);
   const deadline = new AbortController();
   const signal = AbortSignal.any([hostSignal, deadline.signal]);
   const start = performance.now();
   const timer = setTimeout(() => deadline.abort(), options.timeoutMs);
 
+  let exchange;
   let response;
   let code = null;
   let headerValues = null;
@@ -93,63 +106,51 @@ export async function readHttp(endpoint, options, maxRedirects, hostSignal) {
   }
 
   try {
-    for (let followed = 0; ; followed++) {
-      signal.throwIfAborted();
-      response = await getResponse(url, signal);
-      hostSignal.throwIfAborted();
-      const firstValues = firstFieldValues(response.rawHeaders);
-      const location = firstValues.get("location");
-      if (options.followRedirects && redirectStatuses.has(response.statusCode) && location !== undefined) {
-        response.destroy();
-        response = undefined;
-        checkDeadline();
-        const target = redirectTarget(location, url, origin);
-        if (!target) return finish("redirect_blocked");
-        if (followed >= maxRedirects) return finish("redirect_limit_exceeded");
-        url = target;
-        continue;
-      }
+    signal.throwIfAborted();
+    exchange = startRequest(url, options.headers, signal, wire);
+    response = await exchange.response;
+    hostSignal.throwIfAborted();
+    const firstValues = firstFieldValues(response.rawHeaders);
 
-      code = response.statusCode;
-      headerValues = responseHeaders(response, firstValues);
-      if (hasNoBody(code, response)) {
-        checkDeadline();
-        return finish(null, "");
-      }
-
-      // Validate both declarations before reading or checking the elapsed time
-      // again; a final header error takes precedence over our own deadline.
-      const factories = contentDecoders(response.headers["content-encoding"]);
-      if (!factories) return finish("network_error");
-      decoder = textDecoder(firstValues.get("content-type"));
-      if (!decoder) return finish("unsupported_charset");
+    code = response.statusCode;
+    headerValues = responseHeaders(response, firstValues);
+    if (wire?.method === "HEAD" || hasNoBody(code, response)) {
       checkDeadline();
-
-      await pipeline(response, ...factories.map((factory) => factory()), async (source) => {
-        for await (const chunk of source) {
-          checkDeadline();
-          const remaining = options.maxResponseBodyBytes - length;
-          if (chunk.length > remaining) {
-            if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
-            length += remaining;
-            exceeded = true;
-            throw new Error("Body limit exceeded");
-          }
-          chunks.push(chunk);
-          length += chunk.length;
-        }
-      }, { signal });
-      checkDeadline();
-      const stopped = performance.now();
-      const bytes = Buffer.concat(chunks, length);
-      let body;
-      try {
-        body = decoder.decode(bytes);
-      } catch {
-        return finish(decoder.encoding === "utf-8" ? "invalid_utf8" : "invalid_body_encoding", null, stopped);
-      }
-      return finish(null, body, stopped);
+      return finish(null, "");
     }
+
+    // Validate both declarations before reading or checking the elapsed time
+    // again; a final header error takes precedence over our own deadline.
+    const factories = contentDecoders(response.headers["content-encoding"]);
+    if (!factories) return finish("network_error");
+    decoder = textDecoder(firstValues.get("content-type"));
+    if (!decoder) return finish("unsupported_charset");
+    checkDeadline();
+
+    await pipeline(response, ...factories.map((factory) => factory()), async (source) => {
+      for await (const chunk of source) {
+        checkDeadline();
+        const remaining = options.maxResponseBodyBytes - length;
+        if (chunk.length > remaining) {
+          if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
+          length += remaining;
+          exceeded = true;
+          throw new Error("Body limit exceeded");
+        }
+        chunks.push(chunk);
+        length += chunk.length;
+      }
+    }, { signal });
+    checkDeadline();
+    const stopped = performance.now();
+    const bytes = Buffer.concat(chunks, length);
+    let body;
+    try {
+      body = decoder.decode(bytes);
+    } catch {
+      return finish(decoder.encoding === "utf-8" ? "invalid_utf8" : "invalid_body_encoding", null, stopped);
+    }
+    return finish(null, body, stopped);
   } catch {
     hostSignal.throwIfAborted();
     const stopped = performance.now();
@@ -160,5 +161,6 @@ export async function readHttp(endpoint, options, maxRedirects, hostSignal) {
   } finally {
     clearTimeout(timer);
     response?.destroy();
+    exchange?.request.destroy();
   }
 }

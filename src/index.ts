@@ -3,7 +3,8 @@ import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/s
 import packageMetadata from "../package.json" with { type: "json" };
 import { initializeLocalData, reportMcpError, reportStartupError } from "./node-runtime.mjs";
 import { ReadConfigError, readStartupConfig } from "./read-config.js";
-import { registerReadHandlers } from "./read-tool.js";
+import { readHttpRequestConfig } from "./http-request-config.js";
+import { registerHttpHandlers } from "./read-tool.js";
 import { serverConfigSchema } from "./schemas.js";
 
 function start() {
@@ -17,16 +18,18 @@ function start() {
 
   try {
     const config = readStartupConfig();
+    const httpConfig = readHttpRequestConfig();
+    const transportOptions = config.endpoint === undefined ? undefined : { maxBufferSize: httpConfig.maxBufferSize };
     const serverInfo = serverConfigSchema.parse({
       name: packageMetadata.name,
       version: packageMetadata.version,
     });
     serveStdio(() => {
       const server = new McpServer(serverInfo, { capabilities: { tools: {} } });
-      registerReadHandlers(server.server, config);
+      registerHttpHandlers(server.server, config, httpConfig);
       return server;
     }, {
-      transport: new StdioServerTransport(),
+      transport: new StdioServerTransport(undefined, undefined, transportOptions),
       legacy: "serve",
       onerror: reportMcpError,
     });

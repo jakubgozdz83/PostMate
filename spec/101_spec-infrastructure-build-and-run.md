@@ -31,7 +31,7 @@ Specify how to build and start the local PostMate Model Context Protocol (MCP) s
 ## Startup contract
 
 1. Import the package manifest as JSON. Pass only `name` and `version` to the strict `serverConfigSchema`. Require `name` to be exactly `postmate` and `version` to be a nonempty string. If validation fails, do not start serving MCP.
-2. Create `McpServer` with the validated identity and the `tools` capability. Start it using `serveStdio` and `StdioServerTransport`, with `legacy: "serve"` and `reportMcpError` as the SDK error callback. Without a configured read endpoint, no tools are listed. The [read tool specification](104_spec-tool-end-to-end-read.md) defines the opt-in tool and additional startup steps.
+2. Create `McpServer` with the validated identity and the `tools` capability. Start it using `serveStdio` and `StdioServerTransport`, with `legacy: "serve"` and `reportMcpError` as the SDK error callback. Tool discovery does not require a configured endpoint; sending HTTP does. See the [prototype](104_spec-tool-end-to-end-read.md) and [HTTP request](201_spec-tool-read-only-http-requests.md) contracts.
 3. Serve MCP `2026-07-28` over `stdio`, with `2025-11-25` initialization compatibility. Credential profile metadata and alias-only tool input schemas exist, but they are not wired into server startup or any tool. Startup does not load credential values or issue HTTP requests.
 
 ## Commands and acceptance checks

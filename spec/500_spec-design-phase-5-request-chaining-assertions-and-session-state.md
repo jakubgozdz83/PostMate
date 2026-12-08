@@ -17,7 +17,7 @@ Check status, JSONPath expressions, and latency without copying sensitive respon
 
 ## Request chaining with scoped state
 
-Extract named IDs or tokens into bounded, expiring in-memory state scoped to the workflow and approved destination. Expose only references to the model. Obtain any required approval for each step. Clear chain state when the workflow ends or expires.
+Extract named IDs or tokens into bounded, expiring in-memory state scoped to the workflow and approved destination. Expose only references to the model. Clear chain state when the workflow ends or expires.
 
 ## Cookie-based sessions
 

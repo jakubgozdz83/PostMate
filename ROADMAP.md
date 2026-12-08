@@ -15,19 +15,19 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 
 **Exit criterion:** The verified MCP host can execute the configured read.
 
-### Phase 2: General HTTP Client & User Approval 🚀
+### Phase 2: General HTTP Client 🚀
 *Build on the first read to support general HTTP requests.*
 
 [Phase 2 specification](spec/200_spec-design-phase-2-general-http-client-and-user-approval.md)
 
-- [ ] Require human approval before exposing writes
-- [ ] Build and inspect requests
-- [ ] Support common authentication
+- [x] [Build and inspect requests](spec/201_spec-tool-read-only-http-requests.md)
+- [ ] [Local settings UI](spec/202_spec-design-local-settings-ui.md): configure settings and credentials in the browser before implementing HTTP authentication
+- [ ] [Support common authentication](spec/203_spec-tool-http-authentication.md): No Auth (existing default), Bearer Token (pre-issued), Basic Auth, and API key in a header
 - [ ] Export individual requests to cURL
 
-**Exit criterion:** Supported request formats work, and unapproved writes never reach the target.
+**Exit criterion:** Integration tests verify the supported HTTP methods and request formats.
 
-- [ ] Add local credential setup (follow-up; does not block Phase 2 completion)
+**Later, outside Phase 2:** OAuth 2.0 Client Credentials for service access, OAuth 2.0 Authorization Code with PKCE for user access, and AWS SigV4 when an AWS integration needs it. See [authentication priorities](spec/203_spec-tool-http-authentication.md#supported-and-anticipated-modes).
 
 ### Phase 3: OpenAPI Discovery 🧠
 *Use API descriptions to discover operations and prepare requests, not to grant access.*
@@ -39,7 +39,7 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 - [ ] Extend import after the local flow is working (follow-up; does not block Phase 4)
 
 ### Phase 4: Local-First Collections, Environments & Export 📂
-*Make approved API requests reusable without making project files a source of permissions or secrets.*
+*Make API requests reusable without making project files a source of permissions or secrets.*
 
 [Phase 4 specification](spec/400_spec-data-phase-4-local-first-collections-environments-and-export.md)
 
@@ -63,3 +63,7 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 [Phase 6 specification](spec/600_spec-tool-phase-6-graphql-support.md)
 
 - [ ] Support queries, mutations, and schema introspection
+
+### Phase 7: Clear project
+
+- [ ] Remove `prototype_http_get` tool

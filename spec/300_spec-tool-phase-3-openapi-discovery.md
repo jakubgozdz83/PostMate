@@ -20,7 +20,7 @@ Use API descriptions to discover operations and prepare requests, not to grant a
 
 ## Prepare payloads and parameters
 
-Prefer documented examples, then generate templates for a supported subset of schema features. Verify generated payloads against the applicable schema dialect before calling them valid. Report unsupported constructs instead of guessing. Execute through the same HTTP and approval path as manually prepared requests.
+Prefer documented examples, then generate templates for a supported subset of schema features. Verify generated payloads against the applicable schema dialect before calling them valid. Report unsupported constructs instead of guessing. Execute through the same HTTP request path as manually prepared requests.
 
 ## Follow-up: Extend import after the local flow is working
 

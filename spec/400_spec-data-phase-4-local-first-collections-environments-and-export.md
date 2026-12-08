@@ -9,11 +9,11 @@ date_created: 2026-11-30
 
 ## Purpose and scope
 
-Make approved API requests reusable without making project files a source of permissions or secrets.
+Make API requests reusable without making project files a source of permissions or secrets.
 
 ## Project-local collections and environments
 
-Store reusable requests, including those prepared from OpenAPI, as JSON or YAML under `collections/`. Resolve `dev`, `staging`, and `prod` variables locally. Keep secret values out of files intended for Git. Switching environments does not bypass user approval.
+Store reusable requests, including those prepared from OpenAPI, as JSON or YAML under `collections/`. Resolve `dev`, `staging`, and `prod` variables locally. Keep secret values out of files intended for Git.
 
 ## Discoverable metadata
 

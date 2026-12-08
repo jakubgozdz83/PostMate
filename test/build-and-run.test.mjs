@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import {
@@ -61,6 +60,7 @@ function launchPostMate(t, { env = {}, cwd, entrypoint = entry, envFile } = {}) 
 }
 
 const toolName = "prototype_http_get";
+const httpToolName = "http_request";
 const limitTime = { timeout: 10_000 };
 const modernMeta = {
   "io.modelcontextprotocol/protocolVersion": modernProtocolVersion,
@@ -83,11 +83,11 @@ async function openServer(t, launchOptions, revision = modernProtocolVersion) {
     assert.equal(initialized?.protocolVersion, revision);
     server.send({ method: "notifications/initialized" });
   }
-  const callParams = (args) => args === undefined ? { name: toolName } : { name: toolName, arguments: args };
+  const callParams = (args, name) => args === undefined ? { name } : { name, arguments: args };
   return {
     request,
-    call: (args) => request("tools/call", callParams(args)),
-    sendCall: (id, args) => server.send({ id, method: "tools/call", params: { ...callParams(args), ...params } }),
+    call: (args, name = toolName) => request("tools/call", callParams(args, name)),
+    sendCall: (id, args, name = toolName) => server.send({ id, method: "tools/call", params: { ...callParams(args, name), ...params } }),
     cancel: (id) => server.send({ method: "notifications/cancelled", params: { requestId: id, ...params } }),
     receive: server.receive,
     finish: server.finish,
@@ -160,7 +160,7 @@ function assertCacheableResult(result, method) {
     `Expected a valid cacheScope for ${method}`);
 }
 
-test("MCP 2026 discovery lists no tools and keeps diagnostics off stdout", { timeout: 5_000 }, async (t) => {
+test("MCP 2026 discovery lists both tools without an endpoint and keeps diagnostics off stdout", { timeout: 5_000 }, async (t) => {
   const { send, request, finish } = launchPostMate(t);
   const params = { _meta: {
     "io.modelcontextprotocol/protocolVersion": modernProtocolVersion,
@@ -177,7 +177,7 @@ test("MCP 2026 discovery lists no tools and keeps diagnostics off stdout", { tim
   assertCacheableResult(discovery, "server/discover");
 
   const listed = await request(2, "tools/list", params);
-  assert.deepEqual(listed.result?.tools, [], `Expected no tools (error code: ${listed.error?.code})`);
+  assert.deepEqual(listed.result?.tools.map(({ name }) => name), [toolName, httpToolName]);
   assertCacheableResult(listed.result, "tools/list");
   assert.ok((await finish()) === "PostMate: MCP protocol or transport error.",
     "Expected only the fixed protocol diagnostic on stderr");
@@ -197,7 +197,7 @@ test("MCP 2025 initialize followed by tools/list matches Auggie discovery", { ti
 
   send({ method: "notifications/initialized" });
   const listed = await request(2, "tools/list", {});
-  assert.deepEqual(listed.result?.tools, [], `Expected no tools (error code: ${listed.error?.code})`);
+  assert.deepEqual(listed.result?.tools.map(({ name }) => name), [toolName, httpToolName]);
   assert.ok((await finish()) === "", "Expected no protocol diagnostics during legacy discovery");
 });
 
@@ -233,8 +233,6 @@ test("startup creates only entry-relative local-data and preserves existing file
   // An untrusted file in the working directory must not configure the tool.
   await writeFile(join(build.cwd, "read.env"), "POSTMATE_READ_URL=http://127.0.0.1:1/ignored\n");
   const first = await openServer(t, build);
-  assert.deepEqual((await first.request("tools/list")).result.tools, []);
-  assert.equal((await first.call()).error?.code, -32602);
   assert.deepEqual(await readdir(build.storage), []);
   assert.deepEqual(await readdir(build.cwd), ["read.env"]);
   assert.equal(await first.finish(), "");
@@ -242,7 +240,6 @@ test("startup creates only entry-relative local-data and preserves existing file
   const existing = join(build.storage, "existing.txt");
   await writeFile(existing, "fixture data");
   const second = await openServer(t, build);
-  assert.deepEqual((await second.request("tools/list")).result.tools, []);
   assert.equal(await readFile(existing, "utf8"), "fixture data");
   assert.equal(await second.finish(), "");
 });
@@ -261,12 +258,11 @@ test("invalid launch settings fail before serving with fixed diagnostics", limit
     ["POSTMATE_READ_URL", "http://@127.0.0.1/"],
     ["POSTMATE_READ_URL", "http://127.0.0.1/#"],
     ["POSTMATE_READ_URL", "http:127.0.0.1"],
-    ["POSTMATE_FOLLOW_REDIRECTS", "TRUE"],
     ["POSTMATE_RETURN_RESPONSE_HEADER_VALUES", "1"],
     ["POSTMATE_MAX_RESPONSE_BODY_BYTES", "10485761"],
     ["POSTMATE_REQUEST_TIMEOUT_MS", "1800001"],
-    ["POSTMATE_MAX_REDIRECTS", "-1"],
-    ["POSTMATE_MAX_REDIRECTS", "9007199254740992"],
+    ...["", "0", "-1", "1.1", "synthetic-body-limit-marker", "1e3", "9007199254740992", "100000000"]
+      .map((value) => ["POSTMATE_HTTP_MAX_BODY_BYTES", value]),
     ["POSTMATE_ALLOWED_RESPONSE_HEADERS", "x-*,Content-Type"],
     ["POSTMATE_ALLOWED_RESPONSE_HEADERS", "X-Test-Id, ,Content-Type"],
     ["POSTMATE_ALLOWED_RESPONSE_HEADERS", "invalid header"],
@@ -310,8 +306,8 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
     const client = await openServer(t, { env: { POSTMATE_READ_URL: `${http.url}/configured?q=one` } }, revision);
     const listed = (await client.request("tools/list")).result;
     if (revision === modernProtocolVersion) assertCacheableResult(listed, "tools/list");
-    assert.equal(listed.tools.length, 1);
-    const [tool] = listed.tools;
+    assert.deepEqual(listed.tools.map(({ name }) => name).sort(), [httpToolName, toolName]);
+    const tool = listed.tools.find(({ name }) => name === toolName);
     assert.equal(tool.name, toolName);
     assert.equal(tool.description, "Prototype: send a GET request to the endpoint configured at server startup. The caller cannot change the URL.");
     const schema = tool.inputSchema;
@@ -319,8 +315,10 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
     assert.equal(schema.additionalProperties, false);
     assert.deepEqual(schema.required ?? [], []);
     assert.deepEqual(Object.keys(schema.properties).sort(), [
-      "followRedirects", "maxResponseBodyBytes", "returnResponseHeaderValues", "timeoutMs",
+      "headers", "maxResponseBodyBytes", "returnResponseHeaderValues", "timeoutMs",
     ]);
+    assert.equal(schema.properties.headers.type, "object");
+    assert.equal(schema.properties.headers.additionalProperties.type, "string");
     for (const input of [undefined, {}]) {
       const data = readResult(await client.call(input));
       assert.equal(data.code, 200);
@@ -331,7 +329,7 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
 
     for (const input of [
       { url: "synthetic-argument-marker", timeoutMs: 4 }, { timeoutMs: "1234" },
-      { timeoutMs: 1_800_001 }, { maxResponseBodyBytes: 10_485_761 },
+      { followRedirects: true }, { timeoutMs: 1_800_001 }, { maxResponseBodyBytes: 10_485_761 },
     ]) {
       const data = readResult(await client.call(input), "invalid_arguments");
       assertAbsentResponse(data);
@@ -351,6 +349,60 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
     await client.finish();
   });
 }
+
+test("custom request headers are sent unchanged, only for that call", limitTime, async (t) => {
+  const received = [];
+  const http = await fixture(t, (req, res) => {
+    received.push([req.headers.host, req.headers.accept, req.headers["x-request-id"], req.headers["x-empty"]]);
+    res.writeHead(200, { "X-Request-Id": "response-marker" });
+    res.end("fixture response");
+  });
+  const host = new URL(http.url).host;
+  const client = await openServer(t, { env: {
+    POSTMATE_READ_URL: `${http.url}/configured`, POSTMATE_ALLOWED_RESPONSE_HEADERS: "X-Request-Id",
+  } });
+  const accept = "application/json, text/plain;q=0.5";
+  const requestId = "Synthetic-Request-Id/123";
+  const omitted = readResult(await client.call({
+    headers: { Accept: accept, "X-Request-Id": requestId, "X-Empty": "" },
+    returnResponseHeaderValues: false,
+  }));
+  assert.equal(omitted.body, "fixture response");
+  assert.equal(omitted.headers["x-request-id"].reason, "values_disabled");
+  const empty = readResult(await client.call({ headers: {} }));
+  assert.equal(empty.headers["x-request-id"], "response-marker");
+  readResult(await client.call());
+  assert.deepEqual(received, [
+    [host, accept, requestId, ""], [host, undefined, undefined, undefined], [host, undefined, undefined, undefined],
+  ]);
+  assert.deepEqual(http.requests, Array.from({ length: 3 }, () => ["GET", "/configured"]));
+  assert.equal(await client.finish(), "");
+});
+
+test("invalid custom request headers are rejected without sending HTTP", limitTime, async (t) => {
+  const http = await fixture(t, (_req, res) => res.end("unexpected request"));
+  const client = await openServer(t, { env: { POSTMATE_READ_URL: http.url } });
+  const reserved = {
+    hOsT: "different.example.test", "Content-Length": "0", "Transfer-Encoding": "chunked",
+    Trailer: "X-Example", Connection: "close", "Keep-Alive": "timeout=2", TE: "trailers",
+    Upgrade: "example", Expect: "100-continue",
+  };
+  const rejected = [
+    ...Object.entries(reserved).map(([name, value]) => ({ [name]: value })),
+    null, [], "not an object", { "X-Number": 1 }, { Accept: ["application/json"] },
+    { "invalid name": "synthetic" }, { "X-Example": "first\r\nsecond" },
+    { Accept: "application/json", accept: "application/json" },
+  ];
+  for (const headers of rejected) {
+    const data = readResult(await client.call({ headers, returnResponseHeaderValues: false }), "invalid_arguments");
+    assertAbsentResponse(data);
+    assert.equal(data.responseTimeMs, null);
+    assert.equal(data.headerPolicy.valuesEnabled, true);
+    assert.equal(data.error.message, "Invalid arguments for prototype_http_get. Check the tool input schema.");
+  }
+  assert.deepEqual(http.requests, []);
+  assert.equal(await client.finish(), "");
+});
 
 test("response names stay visible while policy, overrides and protected headers govern values", limitTime, async (t) => {
   const responseDate = "Mon, 30 Nov 2026 19:00:00 GMT";
@@ -570,23 +622,6 @@ test("deadline aborts a stalled exchange and only keeps final response data actu
   assert.equal(await client.finish(), "");
 });
 
-test("the deadline includes time spent waiting on redirect responses", limitTime, async (t) => {
-  const http = await fixture(t, async (req, res) => {
-    if (req.url === "/start") {
-      await delay(500);
-      res.writeHead(302, { Location: "/final" }).end("discard this response");
-    } else {
-      await delay(500);
-      res.end("too late for the original deadline");
-    }
-  });
-  const client = await openServer(t, { env: { POSTMATE_READ_URL: `${http.url}/start` } });
-  const data = readResult(await client.call({ followRedirects: true, timeoutMs: 800 }), "timeout");
-  assertAbsentResponse(data);
-  assert.deepEqual(http.requests, [["GET", "/start"], ["GET", "/final"]]);
-  assert.equal(await client.finish(), "");
-});
-
 test("a final response with no header fields returns an empty header map", limitTime, async (t) => {
   const http = await fixture(t, (req) => req.socket.end("HTTP/1.0 200 OK\r\n\r\nheaderless response"));
   const client = await openServer(t, { env: { POSTMATE_READ_URL: http.url } });
@@ -650,101 +685,541 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
   });
 }
 
-test("redirects use only the first Location, resolve against each hop and expose only the final response", limitTime, async (t) => {
-  let status = 302;
-  let locations = ["/new/next", "/unused"];
+test("3xx responses are final and do not trigger a second HTTP request", limitTime, async (t) => {
+  const target = await fixture(t, (_req, res) => res.end("unexpected follow-up"));
+  const cases = [
+    [301, [`${target.url}/other-origin`]],
+    [302, ["/same-origin", "/second-location"]],
+    [303, ["http://["]],
+    [307, []],
+    [308, ["", "/same-origin"]],
+    [304, ["/same-origin"]],
+  ];
+  let index = 0;
   const http = await fixture(t, (req, res) => {
-    if (req.url === "/initial") {
-      res.writeHead(status, ["X-Intermediate", "first", ...locations.flatMap((value) => ["Location", value])]);
-      res.end(status === 304 ? undefined : "intermediate body");
-    } else if (req.url === "/new/next") {
-      res.writeHead(307, { Location: "result", "X-Intermediate": "second" });
-      res.end("another intermediate body");
-    } else {
-      res.writeHead(201, { "Content-Type": "text/plain" });
-      res.end("final body");
-    }
+    if (req.url !== "/configured") return res.end("unexpected follow-up");
+    const [status, locations] = cases[index++];
+    res.writeHead(status, locations.flatMap((value) => ["Location", value]));
+    res.end(status === 304 ? undefined : "redirect response");
   });
-  const client = await openServer(t, { env: { POSTMATE_READ_URL: `${http.url}/initial`,
-    POSTMATE_ALLOWED_RESPONSE_HEADERS: "Location,Content-Type",
+  const client = await openServer(t, { env: {
+    POSTMATE_READ_URL: `${http.url}/configured`, POSTMATE_ALLOWED_RESPONSE_HEADERS: "Location",
   } });
-  const stopped = readResult(await client.call({ returnResponseHeaderValues: true }));
-  assert.equal(stopped.code, 302);
-  assert.equal(stopped.headers.location, "/new/next");
-  assert.equal(stopped.body, "intermediate body");
-  assert.deepEqual(http.requests.splice(0), [["GET", "/initial"]]);
-
-  const followed = readResult(await client.call({ followRedirects: true, returnResponseHeaderValues: true }));
-  assert.equal(followed.code, 201);
-  assert.equal(followed.body, "final body");
-  assert.equal(followed.headers["content-type"], "text/plain");
-  assert.equal(followed.headers["x-intermediate"], undefined);
-  assert.equal(followed.headers.location, undefined);
-  assert.deepEqual(http.requests.splice(0), [["GET", "/initial"], ["GET", "/new/next"], ["GET", "/new/result"]]);
-
-  for (locations of [
-    ["", "/unused"], ["http://["], ["file:///tmp/location"], [`blob:${http.url}/unused`],
-    [`${http.url.replace("//", "//fixture@")}/unused`],
-  ]) {
-    const blocked = readResult(await client.call({ followRedirects: true }), "redirect_blocked");
-    assertAbsentResponse(blocked);
-    assert.equal(blocked.error.message, "The redirect was blocked by PostMate's redirect policy.");
-    assert.deepEqual(http.requests.splice(0), [["GET", "/initial"]]);
+  for (const [status, locations] of cases) {
+    const data = readResult(await client.call());
+    assert.equal(data.code, status);
+    assert.equal(data.body, status === 304 ? "" : "redirect response");
+    assert.equal(data.headers.location, locations[0]);
+    assert.deepEqual(http.requests.splice(0), [["GET", "/configured"]]);
+    assert.deepEqual(target.requests, []);
   }
-
-  locations = [];
-  const noLocation = readResult(await client.call({ followRedirects: true }));
-  assert.equal(noLocation.code, 302);
-  assert.equal(noLocation.headers.location, undefined);
-  status = 304;
-  locations = ["/unused"];
-  const notARedirect = readResult(await client.call({ followRedirects: true }));
-  assert.equal(notARedirect.code, 304);
-  assert.equal(notARedirect.body, "");
-  assert.deepEqual(http.requests, [["GET", "/initial"], ["GET", "/initial"]]);
   assert.equal(await client.finish(), "");
 });
 
-test("configured redirect counts cap follow-up GETs, including a zero limit", limitTime, async (t) => {
-  let terminal = 6;
-  const http = await fixture(t, (req, res) => {
-    const step = Number(req.url.slice(1));
-    if (step === terminal) res.end("last response");
-    else res.writeHead(308, { Location: `/${step + 1}` }).end("discard this");
-  });
-  const env = { POSTMATE_READ_URL: `${http.url}/0`, POSTMATE_FOLLOW_REDIRECTS: "true" };
-  const client = await openServer(t, { env });
-  assert.equal(readResult(await client.call({ followRedirects: false })).code, 308);
-  assert.deepEqual(http.requests.splice(0), [["GET", "/0"]]);
-  assert.equal(readResult(await client.call()).body, "last response");
-  const sevenRequests = Array.from({ length: 7 }, (_, i) => ["GET", `/${i}`]);
-  assert.deepEqual(http.requests.splice(0), sevenRequests);
-  terminal = 7;
-  const blocked = readResult(await client.call(), "redirect_blocked");
-  assertAbsentResponse(blocked);
-  assert.match(blocked.error.message, /effective limit of 6 redirects/);
-  assert.deepEqual(http.requests.splice(0), sevenRequests);
-  assert.equal(await client.finish(), "");
+const httpMethods = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
+const bodyMethods = ["POST", "PUT", "PATCH"];
+const defaultHttpBodyLimit = 10 * 1024 * 1024;
+const httpBodySetting = "POSTMATE_HTTP_MAX_BODY_BYTES";
+const rawBody = (data, encoding = "utf8") => ({ type: "raw", encoding, data });
 
-  for (const maxRedirects of [1, 0]) {
-    const limited = await openServer(t, { env: { ...env, POSTMATE_MAX_REDIRECTS: String(maxRedirects) } });
-    const data = readResult(await limited.call({ followRedirects: true }), "redirect_blocked");
-    assertAbsentResponse(data);
-    assert.match(data.error.message, new RegExp(`effective limit of ${maxRedirects} redirects`));
-    assert.deepEqual(http.requests.splice(0), sevenRequests.slice(0, 1 + maxRedirects));
-    assert.equal(await limited.finish(), "");
+async function requestBytes(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+function openHttpServer(t, { url, limit, revision, ...env }) {
+  return openServer(t, { env: {
+    POSTMATE_READ_URL: url, ...(limit !== undefined && { [httpBodySetting]: String(limit) }), ...env,
+  } }, revision);
+}
+
+async function httpCall(client, args, failure = null) {
+  const response = await client.call(args, httpToolName);
+  const data = readResult(response, failure);
+  assert.deepEqual(response.result.content, []);
+  return data;
+}
+
+test("both HTTP tools keep their schemas without an endpoint and report a configuration failure", limitTime, async (t) => {
+  const http = await fixture(t, (_req, res) => res.end("unexpected request"));
+  for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
+    const unconfigured = await openServer(t, {}, revision);
+    const configured = await openHttpServer(t, { url: http.url, revision });
+    const { tools } = (await unconfigured.request("tools/list")).result;
+    assert.deepEqual(tools, (await configured.request("tools/list")).result.tools);
+    const prototype = readResult(await unconfigured.call(), "endpoint_not_configured");
+    const general = await httpCall(unconfigured, { method: "DELETE" }, "endpoint_not_configured");
+    for (const data of [prototype, general]) {
+      assertAbsentResponse(data);
+      assert.equal(data.responseTimeMs, null);
+      assert.match(data.error.message, /POSTMATE_READ_URL/);
+    }
+    assert.equal((await unconfigured.call({}, "unknown_tool")).error?.code, -32602);
+    assert.equal(await unconfigured.finish(), "");
+    assert.equal(await configured.finish(), "");
   }
+  assert.deepEqual(http.requests, []);
 });
 
-test("same-origin redirect policy never contacts a different loopback origin", limitTime, async (t) => {
-  const target = await fixture(t, (_req, res) => res.end("unreachable by policy"));
-  const http = await fixture(t, (_req, res) => {
-    res.writeHead(301, { Location: target.url.replace("127.0.0.1", "localhost") }).end("not final");
-  });
-  const client = await openServer(t, { env: { POSTMATE_READ_URL: http.url } });
-  const data = readResult(await client.call({ followRedirects: true }), "redirect_blocked");
+function assertInvalidHttp(data, { limit = defaultHttpBodyLimit, timeoutMs = 30_000, valuesEnabled = true } = {}) {
   assertAbsentResponse(data);
+  assert.equal(data.responseTimeMs, null);
+  assert.equal(data.bodyPolicy.limitBytes, limit);
+  assert.equal(data.responseTimeoutPolicy.limitMs, timeoutMs);
+  assert.equal(data.headerPolicy.valuesEnabled, valuesEnabled);
+  assert.equal(data.error.message, "Invalid arguments for http_request. Check the tool input schema.");
+}
+
+for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
+  test(`${revision}: http_request discovery, writes, and malformed MCP calls`, limitTime, async (t) => {
+    const http = await fixture(t, (_req, res) => res.end("created"));
+    const client = await openHttpServer(t, { url: `${http.url}/fixed`, limit: 1234, revision });
+    const { tools } = (await client.request("tools/list")).result;
+    const tool = tools.find(({ name }) => name === httpToolName);
+    assert.equal(tool.annotations.readOnlyHint, false);
+    assert.equal(tool.inputSchema.type, "object");
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    assert.deepEqual(tool.inputSchema.required, ["method"]);
+    const { properties } = tool.inputSchema;
+    assert.deepEqual(Object.keys(properties).sort(), [
+      "body", "headers", "maxResponseBodyBytes", "method", "query", "returnResponseHeaderValues", "timeoutMs",
+    ]);
+    assert.deepEqual(properties.method.enum, httpMethods);
+    assert.equal(properties.maxResponseBodyBytes.maximum, 1234);
+    assert.equal((await httpCall(client, { method: "POST" })).body, "created");
+    for (const args of [undefined, {}]) {
+      assertInvalidHttp(await httpCall(client, args, "invalid_arguments"), { limit: 1234 });
+    }
+    for (const args of [null, [], 1, "synthetic"]) {
+      const response = await client.call(args, httpToolName);
+      assert.equal(response.result, undefined);
+      assert.equal(response.error?.code, -32602);
+    }
+    assert.deepEqual(http.requests, [["POST", "/fixed"]]);
+    assert.equal(await client.finish(), "");
+  });
+}
+
+test("http_request sends all methods to the configured target and keeps header policies separate", limitTime, async (t) => {
+  const received = [];
+  const http = await fixture(t, async (req, res) => {
+    received.push([req.headers, await requestBytes(req)]);
+    res.setHeader("Content-Type", "text/plain");
+    res.setHeader("X-Synthetic", "response-value");
+    res.setHeader("Set-Cookie", "synthetic-fixture=sample");
+    res.statusCode = 404;
+    if (req.method === "HEAD") {
+      res.setHeader("Content-Encoding", "not-a-coding");
+      res.setHeader("Content-Length", "999");
+      res.end();
+    } else res.end("response");
+  });
+  const client = await openHttpServer(t, { url: `${http.url}/fixed`, limit: 100 });
+  for (const method of httpMethods) {
+    const valuesEnabled = method !== "GET";
+    const data = await httpCall(client, {
+      method, headers: { "X-Synthetic": "Synthetic/1", "X-Empty": "" }, returnResponseHeaderValues: valuesEnabled,
+    });
+    assert.equal(data.code, 404);
+    assert.equal(data.body, method === "HEAD" ? "" : "response");
+    assert.equal(data.headerPolicy.valuesEnabled, valuesEnabled);
+    assert.equal(data.headers["set-cookie"].reason, "protected_header");
+    assert.equal(data.headers["x-synthetic"].reason, valuesEnabled ? "not_allowlisted" : "values_disabled");
+    if (valuesEnabled) assert.equal(data.headers["content-type"], "text/plain");
+    const [headers, bytes] = received.at(-1);
+    assert.equal(headers["x-synthetic"], "Synthetic/1");
+    assert.equal(headers["x-empty"], "");
+    assert.equal(headers["content-type"], undefined);
+    assert.equal(headers["transfer-encoding"], undefined);
+    assert.equal(bytes.length, 0);
+    if (bodyMethods.includes(method)) assert.equal(headers["content-length"], "0");
+  }
+  for (const args of [{ headers: {}, timeoutMs: 1 }, { timeoutMs: 1_800_000 }]) {
+    const response = await client.call({ method: "GET", ...args }, httpToolName);
+    assert.equal(response.result.structuredContent.responseTimeoutPolicy.limitMs, args.timeoutMs);
+    // A timeout as short as 1 ms may occur before the fixture receives the request.
+    if (args.timeoutMs === 1_800_000) assert.equal(received.at(-1)[0]["x-synthetic"], undefined);
+  }
+  assert.deepEqual(http.requests.slice(0, httpMethods.length), httpMethods.map((method) => [method, "/fixed"]));
+  assert.equal(await client.finish(), "");
+});
+
+test("http_request rejects invalid arguments atomically before sending HTTP", limitTime, async (t) => {
+  const http = await fixture(t, (_req, res) => res.end("ok"));
+  const client = await openHttpServer(t, {
+    url: http.url, limit: 1024, POSTMATE_REQUEST_TIMEOUT_MS: "9876", POSTMATE_RETURN_RESPONSE_HEADER_VALUES: "false",
+  });
+  const get = (field, values) => values.map((value) => ({ method: "GET", [field]: value }));
+  const post = (bodies) => bodies.map((body) => ({ method: "POST", body }));
+  const mp = (parts) => ({ type: "multipart", parts });
+  const text = { type: "text", name: "sample", value: "synthetic" };
+  const file = { type: "file", name: "sample", filename: "sample.bin", data: "AA==" };
+  const badPairs = [null, {}, "synthetic", ["x"], [["x"]], [["x", "y", "z"]], [[1, "x"]], [["x", 1]]];
+  const rejected = [
+    { method: "GET", url: "synthetic-argument-marker", timeoutMs: 12, maxResponseBodyBytes: 1, returnResponseHeaderValues: true },
+    { method: "GET", followRedirects: true },
+    ...get("method", ["TRACE", "get", "", 1, null]),
+    ...get("query", badPairs),
+    ...get("headers", [null, [], "synthetic", { Accept: 1 }, { "invalid name": "synthetic" },
+      { "X-Test": "first\r\nsecond" }, { Accept: "text/plain", accept: "text/plain" },
+      ...["hOsT", "Content-Length", "Transfer-Encoding", "Trailer", "Connection", "Keep-Alive", "TE", "Upgrade", "Expect"]
+        .map((field) => ({ [field]: "synthetic" }))]),
+    ...httpMethods.filter((method) => !bodyMethods.includes(method)).map((method) => ({ method, body: rawBody("") })),
+    ...post([null, [], "synthetic", {}, { type: "unsupported" }, { type: "json" }, { type: "json", value: null, extra: 1 },
+      { type: "urlencoded" }, ...badPairs.map((fields) => ({ type: "urlencoded", fields })),
+      { type: "multipart" }, mp([]), mp(null), mp([null]), mp([{}]), mp([{ type: "text", name: "sample" }]),
+      mp([{ ...text, extra: true }]), mp([{ type: "file", name: "sample", filename: "sample.bin" }]),
+      ...["", 'bad"name', "bad\\name", "ż", "name\r\n"].map((name) => mp([{ ...text, name }])),
+      ...["", "nested/sample.bin", "nested\\sample.bin", 'bad"name', "bad\x7f"].map((filename) => mp([{ ...file, filename }])),
+      ...["text", "text/", "text/*", "text /plain", "text/plain; charset=utf-8", "text/plain\n"].map((contentType) => mp([{ ...file, contentType }])),
+      mp([{ ...file, data: "AB==" }]),
+      { type: "raw", data: "sample" }, { type: "raw", encoding: "ascii", data: "sample" },
+      { type: "raw", encoding: "utf8" }, rawBody(1),
+      ...["_w==", "-w==", "A", "Zg=", "Zg", "AB==", "AAB=", "Zg===", "Zg==\n", "Z g=", "data:text/plain;base64,Zg=="]
+        .map((value) => rawBody(value, "base64"))]),
+    { method: "POST", body: mp([text]), headers: { "cOnTeNt-TyPe": "multipart/form-data" } },
+    ...get("timeoutMs", [0, -1, 1_800_001, 1.5, "1", null, true]),
+    ...get("maxResponseBodyBytes", [0, -1, 1025, 2.5, "1", null, []]),
+    ...get("returnResponseHeaderValues", [0, "false", null]),
+  ];
+  for (const [index, args] of rejected.entries()) {
+    await t.test(`invalid tool input ${index + 1}`, async () => {
+      const data = await httpCall(client, args, "invalid_arguments");
+      assertInvalidHttp(data, { limit: 1024, timeoutMs: 9876, valuesEnabled: false });
+    });
+  }
+  assert.deepEqual(http.requests, []);
+  const fallback = await httpCall(client, { method: "GET" });
+  assert.equal(fallback.headerPolicy.valuesEnabled, false);
+  assert.equal(fallback.responseTimeoutPolicy.limitMs, 9876);
+  const override = await httpCall(client, { method: "GET", returnResponseHeaderValues: true });
+  assert.equal(override.headerPolicy.valuesEnabled, true);
+  assert.deepEqual(Object.keys(fallback.headers), Object.keys(override.headers));
+  assert.equal(await client.finish(), "");
+});
+
+test("http_request appends ordered form-encoded query pairs without rewriting the configured target", limitTime, async (t) => {
+  const http = await fixture(t, (_req, res) => res.end());
+  const cases = [
+    ["/items?q=a%20b", [["page", "2"], ["q", "c d"], ["q", "e+f"]], "/items?q=a%20b&page=2&q=c+d&q=e%2Bf"],
+    ["/items?", [["page", "2"]], "/items?page=2"],
+    ["/items?q=a%20b&", [["page", "2"]], "/items?q=a%20b&page=2"],
+    ["/items&", [["", ""], ["ą&+", "a b"], ["", "&"]], "/items&?=&%C4%85%26%2B=a+b&=%26"],
+  ];
+  for (const [target, query, appended] of cases) {
+    const client = await openHttpServer(t, { url: http.url + target });
+    await httpCall(client, { method: "GET", query });
+    await httpCall(client, { method: "GET" });
+    await httpCall(client, { method: "GET", query: [] });
+    assert.deepEqual(http.requests.splice(0), [["GET", appended], ["GET", target], ["GET", target]]);
+    assert.equal(await client.finish(), "");
+  }
+});
+
+const multipartBody = {
+  type: "multipart", parts: [
+    { type: "text", name: "sample", value: "Zażółć gęślą jaźń" },
+    { type: "file", name: "sample", filename: "data.bin", data: "AP+A", contentType: "application/x-fixture" },
+    { type: "file", name: "empty", filename: "empty.bin", data: "" },
+  ],
+};
+
+function expectedMultipart(boundary) {
+  const delimiter = `--${boundary}\r\n`;
+  const text = Buffer.from(delimiter + "Content-Disposition: form-data; name=\"sample\"\r\n" +
+    "Content-Type: text/plain; charset=utf-8\r\n\r\nZażółć gęślą jaźń\r\n");
+  const file = Buffer.from(delimiter + "Content-Disposition: form-data; name=\"sample\"; filename=\"data.bin\"\r\n" +
+    "Content-Type: application/x-fixture\r\n\r\n");
+  const empty = Buffer.from("\r\n" + delimiter + "Content-Disposition: form-data; name=\"empty\"; filename=\"empty.bin\"\r\n" +
+    `Content-Type: application/octet-stream\r\n\r\n\r\n--${boundary}--\r\n`);
+  return Buffer.concat([text, file, Buffer.from([0, 255, 128]), empty]);
+}
+
+const encodedBodyCases = [
+  { method: "POST", body: { type: "json", value: { name: "ż" } }, type: "application/json", expected: Buffer.from('{"name":"ż"}') },
+  { method: "PUT", body: { type: "urlencoded", fields: [["", ""], ["x", "ż + &"], ["x", "b"]] },
+    type: "application/x-www-form-urlencoded", expected: Buffer.from("=&x=%C5%BC+%2B+%26&x=b") },
+  { method: "PATCH", body: rawBody("ż\n\0"), type: "text/plain; charset=utf-8", expected: Buffer.from("ż\n\0") },
+  { method: "POST", body: rawBody("AP+A/w==", "base64"), type: "application/octet-stream", expected: Buffer.from([0, 255, 128, 255]) },
+];
+
+function assertSentBody({ headers, bytes }, expected, contentType) {
+  assert.deepEqual(bytes, expected);
+  assert.equal(headers["content-length"], String(expected.length));
+  assert.equal(headers["content-type"], contentType);
+  assert.equal(headers["transfer-encoding"], undefined);
+}
+
+test("http_request encodes JSON, ordered form fields, multipart and raw bodies on the wire", limitTime, async (t) => {
+  let received;
+  const http = await fixture(t, async (req, res) => {
+    received = { headers: req.headers, bytes: await requestBytes(req) };
+    res.end();
+  });
+  const client = await openHttpServer(t, { url: http.url });
+  const patch = [{ op: "replace", path: "/name", value: "ż" }];
+  const cases = [
+    ...encodedBodyCases,
+    { method: "PATCH", body: { type: "json", value: patch }, headers: { "cOnTeNt-TyPe": "application/json-patch+json" },
+      type: "application/json-patch+json", expected: Buffer.from(JSON.stringify(patch)) },
+    ...[23, true, '{"name":"sample"}', null, JSON.parse('{"__proto__":{"field":1}}')].map((value) => ({
+      method: "POST", body: { type: "json", value }, type: "application/json", expected: Buffer.from(JSON.stringify(value)),
+    })),
+    { method: "POST", body: { type: "urlencoded", fields: [] }, type: "application/x-www-form-urlencoded", expected: Buffer.alloc(0) },
+    { method: "POST", body: rawBody(""), type: "text/plain; charset=utf-8", expected: Buffer.alloc(0) },
+    { method: "POST", body: rawBody("", "base64"), type: "application/octet-stream", expected: Buffer.alloc(0) },
+    { method: "POST", body: rawBody("AP+A", "base64"), type: "application/octet-stream", expected: Buffer.from([0, 255, 128]) },
+  ];
+  for (const { type, expected, ...args } of cases) {
+    await httpCall(client, args);
+    assertSentBody(received, expected, type);
+  }
+  await httpCall(client, { method: "POST", body: multipartBody });
+  const contentType = received.headers["content-type"];
+  const match = /^multipart\/form-data; boundary=(postmate-[a-f0-9]{36})$/.exec(contentType);
+  assert.ok(match, "Expected a generated multipart boundary");
+  assertSentBody(received, expectedMultipart(match[1]), contentType);
+  assert.deepEqual(http.requests.map(([method]) => method), [...cases.map(({ method }) => method), "POST"]);
+  assert.equal(await client.finish(), "");
+});
+
+test("http_request counts every encoded HTTP request byte, including multipart metadata", limitTime, async (t) => {
+  let received;
+  const http = await fixture(t, async (req, res) => {
+    received = { headers: req.headers, bytes: await requestBytes(req) };
+    res.end();
+  });
+  const multipartLength = expectedMultipart("postmate-" + "0".repeat(36)).length;
+  const cases = [...encodedBodyCases.map(({ method, body, expected }) => ({ method, body, length: expected.length })),
+    { method: "POST", body: multipartBody, length: multipartLength }];
+  for (const { length, ...args } of cases) {
+    for (const delta of [-1, 0, 1]) {
+      const limit = length + delta;
+      const client = await openHttpServer(t, { url: http.url, limit });
+      received = undefined;
+      if (delta < 0) {
+        assertInvalidHttp(await httpCall(client, args, "invalid_arguments"), { limit });
+        assert.equal(received, undefined);
+      } else {
+        await httpCall(client, args);
+        assert.equal(received.bytes.length, length);
+        assert.equal(received.headers["content-length"], String(length));
+      }
+      assert.equal(await client.finish(), "");
+    }
+  }
+  const client = await openHttpServer(t, { url: http.url, limit: 1 });
+  for (const size of [0, 1, 2]) {
+    const args = { method: "POST", body: rawBody("a".repeat(size)) };
+    if (size === 2) assertInvalidHttp(await httpCall(client, args, "invalid_arguments"), { limit: 1 });
+    else {
+      await httpCall(client, args);
+      assertSentBody(received, Buffer.alloc(size, "a"), "text/plain; charset=utf-8");
+    }
+  }
+  assert.equal(http.requests.length, 2 * cases.length + 2);
+  assert.equal(await client.finish(), "");
+});
+
+test("http_request measures decompressed responses and keeps request and response limits independent", limitTime, async (t) => {
+  let response = "";
+  let received;
+  const http = await fixture(t, async (req, res) => {
+    received = await requestBytes(req);
+    const compressed = req.url.endsWith("?gzip=1");
+    res.writeHead(201, { "Content-Type": "text/plain", ...(compressed && { "Content-Encoding": "gzip" }) });
+    res.end(compressed ? gzipSync(response) : response);
+  });
+  const limit = 64;
+  const client = await openHttpServer(t, { url: http.url, limit });
+  const compressedText = "A".repeat(limit - 1) + "ż";
+  assert.ok(gzipSync(compressedText).length < limit);
+  for (const method of ["GET", "POST"]) {
+    for (const [text, expected, failure, compressed] of [
+      ["", "", null, false], ["a".repeat(limit - 1), "a".repeat(limit - 1), null, false],
+      ["a".repeat(limit), "a".repeat(limit), null, false],
+      ["a".repeat(limit + 1), "a".repeat(limit), "body_limit_exceeded", false],
+      [compressedText, "A".repeat(limit - 1), "body_limit_exceeded", true],
+    ]) {
+      response = text;
+      const data = await httpCall(client, { method, ...(compressed && { query: [["gzip", "1"]] }) }, failure);
+      assert.equal(data.code, 201);
+      assert.equal(data.headers["content-type"], "text/plain");
+      assert.equal(data.headers["content-length"], undefined);
+      assert.equal(data.bodyPolicy.limitBytes, limit);
+      assert.equal(data.body, expected);
+    }
+  }
+  response = "abc";
+  const body = rawBody("synthetic request");
+  for (const maxResponseBodyBytes of [1, 2, limit, undefined]) {
+    const failure = maxResponseBodyBytes && maxResponseBodyBytes < 3 ? "body_limit_exceeded" : null;
+    const data = await httpCall(client, { method: "POST", body, maxResponseBodyBytes }, failure);
+    assert.deepEqual(received, Buffer.from(body.data));
+    assert.equal(data.bodyPolicy.limitBytes, maxResponseBodyBytes ?? limit);
+    assert.equal(data.body, response.slice(0, maxResponseBodyBytes ?? limit));
+    assert.match(data.bodyPolicy.hint, /POSTMATE_HTTP_MAX_BODY_BYTES.*10 MiB.*maxResponseBodyBytes can only lower/);
+  }
+  assertInvalidHttp(await httpCall(client, { method: "GET", maxResponseBodyBytes: limit + 1 }, "invalid_arguments"), { limit });
+  assert.equal(http.requests.length, 14);
+  assert.equal(readResult(await client.call()).bodyPolicy.limitBytes, 1_048_576);
+  assert.equal(await client.finish(), "");
+});
+
+test("http_request enforces the 10 MiB default on decoded uploads and GET/POST responses", { timeout: 25_000 }, async (t) => {
+  const limit = defaultHttpBodyLimit;
+  const text = "a".repeat(limit);
+  const full = Buffer.from(text);
+  const compressed = gzipSync(text + "b");
+  let upload;
+  let lengthHeader;
+  const http = await fixture(t, async (req, res) => {
+    upload = await requestBytes(req);
+    lengthHeader = req.headers["content-length"];
+    if (req.url.endsWith("?extra=1")) {
+      res.setHeader("Content-Encoding", "gzip");
+      res.end(compressed);
+    } else res.end(text);
+  });
+  const client = await openHttpServer(t, { url: http.url });
+  for (const method of ["POST", "GET"]) {
+    const body = method === "POST" ? rawBody(full.toString("base64"), "base64") : undefined;
+    const data = await httpCall(client, { method, body });
+    assert.equal(data.bodyPolicy.limitBytes, limit);
+    assert.ok(data.body === text, "Expected exactly 10 MiB of response text");
+    if (body) {
+      assert.ok(full.equals(upload), "Expected exactly 10 MiB of decoded request bytes");
+      assert.equal(lengthHeader, String(limit));
+    }
+    const limited = await httpCall(client, { method, query: [["extra", "1"]] }, "body_limit_exceeded");
+    assert.equal(limited.code, 200);
+    assert.equal(limited.bodyPolicy.limitBytes, limit);
+    assert.ok(limited.body === text, "Expected only the prefix within the default response limit");
+  }
+  const large = rawBody(Buffer.alloc(limit + 1, "a").toString("base64"), "base64");
+  assertInvalidHttp(await httpCall(client, { method: "POST", body: large }, "invalid_arguments"));
+  assert.equal(http.requests.length, 4);
+  assert.equal(await client.finish(), "");
+
+  const raised = await openHttpServer(t, { url: http.url, limit: limit + 1 });
+  const data = await httpCall(raised, { method: "POST", body: large, query: [["extra", "1"]] });
+  assert.ok(data.body === text + "b", "Expected the raised response limit to accept one more byte");
+  assert.equal(data.bodyPolicy.limitBytes, limit + 1);
+  assert.equal(upload.length, limit + 1);
+  assert.equal(lengthHeader, String(limit + 1));
+  assert.equal(http.requests.length, 5);
+  assert.equal(await raised.finish(), "");
+});
+
+test("http_request sizes the stdio buffer for worst-case JSON escaping and closes on overflow", { timeout: 20_000 }, async (t) => {
+  const limit = 2 * 1024 * 1024;
+  let uploaded;
+  const http = await fixture(t, async (req, res) => {
+    uploaded = await requestBytes(req);
+    res.end();
+  });
+  const client = await openHttpServer(t, { url: http.url, limit });
+  const body = rawBody("\0".repeat(limit));
+  assert.ok(Buffer.byteLength(JSON.stringify(body)) > defaultHttpBodyLimit);
+  await httpCall(client, { method: "POST", body });
+  assert.ok(Buffer.alloc(limit).equals(uploaded), "Expected precisely 2 MiB of unescaped zero bytes");
+  assertInvalidHttp(await httpCall(client, { method: "POST", body: rawBody(body.data + "\0") }, "invalid_arguments"), { limit });
+  const overflow = rawBody(body.data + "\0".repeat(1 + Math.ceil(65_536 / 6)));
+  client.sendCall(700, { method: "POST", body: overflow }, httpToolName);
+  // A request behind the oversized line must not be dispatched either.
+  client.sendCall(701, { method: "GET" }, httpToolName);
+  assert.equal(await client.finish(), "PostMate: MCP protocol or transport error.");
+  assert.deepEqual(http.requests, [["POST", "/"]]);
+});
+
+test("http_request never follows redirects or retries a write on timeout or connection loss", limitTime, async (t) => {
+  const target = await fixture(t, (_req, res) => res.end("unexpected redirect"));
+  let state = "redirect";
+  let uploaded;
+  const http = await fixture(t, async (req, res) => {
+    uploaded = await requestBytes(req);
+    if (state === "redirect") res.writeHead(307, { Location: `${target.url}/other` }).end("redirect");
+    if (state === "disconnect") req.socket.destroy();
+  });
+  const client = await openHttpServer(t, { url: http.url, POSTMATE_ALLOWED_RESPONSE_HEADERS: "Location" });
+  const body = rawBody("synthetic write");
+  for (const method of httpMethods) {
+    const data = await httpCall(client, { method, ...(method === "POST" && { body }) });
+    assert.equal(data.code, 307);
+    assert.equal(data.body, method === "HEAD" ? "" : "redirect");
+    assert.equal(data.headers.location, `${target.url}/other`);
+    if (method === "POST") assert.deepEqual(uploaded, Buffer.from(body.data));
+  }
+  for (const [mode, failure] of [["stall", "timeout"], ["disconnect", "network_error"]]) {
+    state = mode;
+    uploaded = undefined;
+    const data = await httpCall(client, { method: "POST", body, timeoutMs: 600 }, failure);
+    assertAbsentResponse(data);
+    assert.deepEqual(uploaded, Buffer.from(body.data));
+  }
+  assert.deepEqual(http.requests.map(([method]) => method), [...httpMethods, "POST", "POST"]);
   assert.deepEqual(target.requests, []);
-  assert.deepEqual(http.requests, [["GET", "/"]]);
+  assert.equal(await client.finish(), "");
+});
+
+test("http_request cancels an in-progress upload or response read without sending a late reply", { timeout: 15_000 }, async (t) => {
+  let started;
+  let closed;
+  const http = await fixture(t, (req, res) => {
+    res.once("close", closed.resolve);
+    if (req.method === "GET") res.writeHead(200, { "Content-Type": "text/plain" }).write("stalled response");
+    started.resolve(req);
+  });
+  const client = await openHttpServer(t, { url: http.url });
+  for (const [id, args] of [[901, { method: "GET" }], [902, { method: "POST", body: rawBody("a".repeat(defaultHttpBodyLimit)) }]]) {
+    started = Promise.withResolvers();
+    closed = Promise.withResolvers();
+    client.sendCall(id, { ...args, timeoutMs: 60_000 }, httpToolName);
+    const req = await started.promise;
+    if (args.body) assert.equal(req.complete, false);
+    client.cancel(id);
+    req.resume();
+    await closed.promise;
+    assert.equal((await client.request("tools/list")).result.tools.length, 2);
+  }
+  started = Promise.withResolvers();
+  closed = Promise.withResolvers();
+  client.sendCall(903, { method: "POST", body: rawBody("a".repeat(defaultHttpBodyLimit)), timeoutMs: 60_000 }, httpToolName);
+  const req = await started.promise;
+  assert.equal(req.complete, false);
+  const finishing = client.finish();
+  req.resume();
+  const [diagnostics] = await Promise.all([finishing, closed.promise]);
+  assert.equal(diagnostics, "");
+  assert.deepEqual(http.requests, [["GET", "/"], ["POST", "/"], ["POST", "/"]]);
+});
+
+test("http_request returns early final responses without waiting for a stalled upload", { timeout: 15_000 }, async (t) => {
+  let truncated = false;
+  let incoming;
+  const text = "too large";
+  const http = await fixture(t, (req) => {
+    incoming = req;
+    assert.equal(req.complete, false);
+    const headers = "HTTP/1.1 413 Content Too Large\r\nContent-Type: text/plain\r\nConnection: close\r\n";
+    // Write directly so the fixture doesn't drain the request automatically on res.end().
+    if (truncated) {
+      req.socket.write(`${headers}Content-Length: 100\r\n\r\n`);
+      req.socket.end(text);
+    } else req.socket.write(`${headers}Content-Length: ${text.length}\r\n\r\n${text}`);
+  });
+  const client = await openHttpServer(t, { url: http.url });
+  const body = rawBody("a".repeat(defaultHttpBodyLimit));
+  for (const partial of [false, true]) {
+    truncated = partial;
+    const data = await httpCall(client, { method: "POST", body, timeoutMs: 60_000 }, partial ? "network_error" : null);
+    assert.equal(data.code, 413);
+    assert.equal(data.headers["content-type"], "text/plain");
+    if (partial) assert.ok(data.body === text || data.body === null);
+    else assert.equal(data.body, text);
+    assert.equal(incoming.complete, false);
+  }
+  assert.deepEqual(http.requests, [["POST", "/"], ["POST", "/"]]);
   assert.equal(await client.finish(), "");
 });
