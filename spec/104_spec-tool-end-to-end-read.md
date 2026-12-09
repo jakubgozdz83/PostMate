@@ -5,7 +5,7 @@ date_created: 2026-11-30
 
 # Deliver one end-to-end read
 
-**Status:** Implemented (AS-IS)
+**Status:** Historical implementation. [202 — Local settings UI](202_spec-design-local-settings-ui.md) replaced environment configuration and removed `prototype_http_get`. Use `http_request` with `method: "GET"`; see [201](201_spec-tool-read-only-http-requests.md#transport-and-response-diagnostics) for current HTTP diagnostics and TLS launch configuration.
 
 ## Scope and endpoint
 

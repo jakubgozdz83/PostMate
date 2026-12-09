@@ -10,10 +10,11 @@
 | Language and compiler | TypeScript `5.9.3` (`tsc`) and JavaScript `.mjs` modules using Node's built-in APIs | [`tsconfig.json`](../tsconfig.json) compiles `src/` to `dist/`, targeting ES2022 with `NodeNext` module resolution and strict type checking. The package uses ES modules. |
 | MCP SDK | `@modelcontextprotocol/server` `2.4.0` | Provides `McpServer`, `serveStdio`, and `StdioServerTransport`. The [entry point](../src/index.ts) enables the legacy handshake alongside modern discovery. |
 | MCP protocol | `2026-07-28` discovery; `2025-11-25` initialization compatibility | JSON-RPC over `stdio`. Both revisions are covered by the [smoke tests](../test/build-and-run.test.mjs). |
-| Validation | Zod `4.6.7` | Validates [server identity and credential schemas](../src/schemas.ts) and generates both input JSON Schemas from the [prototype schema](../src/read-config.ts) and the [HTTP request schema](../src/http-request-config.ts) used to validate arguments. |
-| HTTP and decoding | Node `http`, `https`, `buffer`, `crypto`, `stream`, `zlib`, and `TextDecoder` | Encode request bodies, send one request without following redirects, read individual response header fields, and limit bytes after decompression. Require full ICU for the supported text encodings. |
+| Validation | Zod `4.6.7` | Validates [local settings and credential profiles](../src/local-settings.ts), [server identity](../src/schemas.ts), and [HTTP arguments](../src/http-request-config.ts). |
+| HTTP and decoding | Node `http`, `https`, `net`, `tls`, `buffer`, `stream`, `zlib`, and `TextDecoder` | Check the connected peer, verify TLS by default, send one request without following redirects, and limit bytes after decompression. Node reads `NODE_EXTRA_CA_CERTS` at startup. The launch-only setting `NODE_TLS_REJECT_UNAUTHORIZED=0` disables HTTPS peer verification for all calls, including when a credential is attached. Use full ICU for the supported text encodings. |
+| Settings UI and storage | Node `http`, `fs`, `crypto`, `child_process`; server-rendered HTML | Loopback-only panel; no frontend framework or external services. The installation's `dist/local-data/` survives `npm run build`; deleting `dist/` also deletes settings and history. |
 | Packages | npm with a committed [`package-lock.json`](../package-lock.json) | Use `npm ci` to install the locked dependency tree. [`package.json`](../package.json) lists the direct dependencies and scripts. |
-| Tests | Built-in `node:test` and `node:assert/strict` | Imports compiled schemas and starts the compiled entry point as a child process for protocol and HTTP checks. HTTP fixtures listen only on loopback; no external API or installed MCP host is required for the automated suite. |
+| Tests | Built-in `node:test` and `node:assert/strict` | Imports compiled schemas and starts the compiled entry point as a child process for protocol and HTTP checks. Loopback HTTPS fixtures use temporary certificates generated with `node:crypto` and trusted explicitly where required. No external API or installed MCP host is required. |
 
 ## Build and verification
 
@@ -24,12 +25,12 @@ Run these commands from the repository root with the pinned development version 
 | `npm ci` | Install the locked dependencies. |
 | `npm run typecheck` | Check TypeScript without emitting files. |
 | `npm run build` | Compile the entry point and supporting modules into `dist/`. |
-| `npm run test:smoke` | Validate schemas and run the protocol and loopback HTTP tests against fresh build output. Run the build first; this script does not build. |
+| `npm run test:smoke` | Validate schemas, the settings store and recovery, local panel behavior, and MCP/HTTP exchanges against fresh build output. Run the build first. |
 
 `dist/index.js` is the executable entry point, not a standalone bundle: it uses the package manifest and installed dependencies. `npm start` is the local launch script. An MCP host should run `node` and pass the absolute path to `dist/index.js` directly, as described in the [project README](../README.md).
 
-The [host discovery specification](../spec/103_spec-process-verify-target-mcp-host.md) records manual discovery checks without an endpoint. The [read tool specification](../spec/104_spec-tool-end-to-end-read.md#auggie-compatibility-check) defines separate host checks with the tool enabled.
+The [host discovery specification](../spec/103_spec-process-verify-target-mcp-host.md) records the original manual discovery checks. The [settings specification](../spec/202_spec-design-local-settings-ui.md#acceptance-and-tests) defines the current browser and host checks.
 
 ## Outside the current stack
 
-The application has no destination catalog, OpenAPI importer, persistent store, or credential-loading backend.
+The application has no destination catalog, OpenAPI importer, OS credential store integration, automatic token acquisition, or AWS request signing.

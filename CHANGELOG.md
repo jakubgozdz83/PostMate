@@ -6,6 +6,8 @@ Notable changes to PostMate are recorded here.
 
 ### Added
 
+- Add a loopback-only settings panel for confirmed configuration changes and local management of plaintext credential profiles. Keep five committed revisions for automatic recovery. MCP can return a verified panel link without exposing saved credentials.
+- Let `http_request` select saved Bearer, Basic, or header API key credentials by alias for a matching HTTPS origin. Verify TLS by default, redact literal credential reflections in results, and omit incomplete authenticated response bodies.
 - Add `http_request` for seven HTTP methods against the fixed startup endpoint, with ordered query parameters, custom headers, and JSON, form, multipart, or raw request bodies. It reuses structured responses and cancellation, never follows redirects or retries, and derives the MCP input buffer from a separately configurable HTTP body limit.
 - Opt-in `prototype_http_get` reads one startup-configured endpoint without loading credentials. It returns structured results, including safe header placeholders and partial text for interrupted reads, and stops HTTP work if the MCP host cancels or disconnects.
 - Add per-call request headers to `prototype_http_get` for API options such as response format. Accepted values are sent unchanged; malformed fields, case-insensitive duplicates, and HTTP client-controlled fields are rejected before the request.
@@ -20,6 +22,10 @@ Notable changes to PostMate are recorded here.
 
 ### Changed
 
+- Report actionable DNS, connection, TLS, and HTTP response failures from `http_request`, with an allowlisted Node.js `error.causeCode` when available. Preserve the status and filtered response data rather than exposing raw exceptions.
+- Document `NODE_EXTRA_CA_CERTS` for trusting a private CA in the MCP launch environment. Honor `NODE_TLS_REJECT_UNAUTHORIZED=0` for local development, including calls with managed credentials. Keep the HTTPS origin check and response redaction in that mode.
+- Rename the settings revision directory to `settings-history/` and migrate existing revisions without changing their order.
+- Read `http_request` settings for each call, so saves apply without reconnecting. Keep discovery and the MCP input budget fixed while allowing the HTTP body limit to change between 1 byte and 16 MiB. Block the settings panel as an API destination before sending HTTP bytes.
 - Always list both HTTP tools. When no endpoint is configured, calls report `endpoint_not_configured` without sending a request, so tool discovery no longer depends on the endpoint setting.
 - Add `Date` to the default response header allowlist.
 - Rename the top-level MCP result fields `bodyLimit` to `bodyPolicy` and `timeout` to `responseTimeoutPolicy`.
@@ -27,14 +33,20 @@ Notable changes to PostMate are recorded here.
 
 ### Removed
 
+- Remove `prototype_http_get` and environment-based PostMate configuration. Use `http_request` with `method: "GET"` and configure the endpoint in the local panel.
 - Remove redirect following from `prototype_http_get`. A `3xx` response is now final, so PostMate never contacts a second URL.
 
 ### Fixed
 
+- Avoid rejecting unrelated local API calls because the panel's startup lock is busy. Still block a matching listener or a potentially matching listener whose binding cannot be established.
+- Let already running MCP instances verify and renew a replacement settings panel without requiring another link lookup or launching a panel in the background.
 - Point callers to `headerPolicy` when response header values are disabled for a call.
 - Use the SDK's tool listing instead of an always-empty override, so registered tools will appear in MCP discovery.
 
 ### Verified
 
+- Verified HTTPS launch options and structured HTTP diagnostics on Windows with Node.js 24.14.0: type checking, build, and all 168 smoke tests passed using local fixtures.
+- Verified HTTP authentication on Windows with Node.js 24.14.0: type checking, build, and all 165 smoke tests passed. Local HTTPS tests cover verified TLS, origin binding, literal response redaction, and a settings change during an in-flight handshake.
+- Verified local settings on Windows with Node.js 24.14.0: type checking, build, and all 159 smoke tests passed, including local API calls during panel startup, keep-alive after panel replacement, and a worst-case JSON-escaped 16 MiB request. After making panel verification cancellable on MCP shutdown, type checking, build, and six focused tests passed. A manual endpoint change took effect on the next GET without restarting MCP; remaining browser and target-host checks are pending.
 - Completed the Phase 2 request-building checks on Node.js 22.12.0 and 26.13.1: clean install, type-check, build, and all 146 smoke tests passed on both versions.
 - Completed the Phase 1 baseline on full-ICU Node.js 22.12.0 and 26.13.1: clean install, type-check, build, and all 25 smoke tests passed on both versions.

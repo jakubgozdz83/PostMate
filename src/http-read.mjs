@@ -1,14 +1,19 @@
+import { once } from "node:events";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { connect, isIP } from "node:net";
 import { pipeline } from "node:stream/promises";
+import { connect as connectTls } from "node:tls";
+import { transportFailure } from "./http-failure.mjs";
+import { socketHostname } from "./node-runtime.mjs";
 import { contentDecoders, decodePartial, textDecoder } from "./read-encoding.mjs";
 
-function startRequest(url, headers, signal, wire) {
+function startRequest(url, headers, signal, wire, socket) {
   const send = url.protocol === "https:" ? httpsRequest : httpRequest;
   const { promise, resolve, reject } = Promise.withResolvers();
   let upload;
   const target = wire && { method: wire.method, path: wire.path };
-  const request = send(url, { agent: false, headers, signal, ...target }, (response) => {
+  const request = send(url, { createConnection: () => socket, headers, signal, ...target }, (response) => {
     // Stop queuing upload bytes at final headers, but leave the socket open for the response.
     if (upload) request.off("drain", upload);
     // Abort can arrive after headers but before the body pipeline is installed.
@@ -55,12 +60,28 @@ function firstFieldValues(rawHeaders) {
   return values;
 }
 
-function responseHeaders(response, firstValues) {
-  return Array.from(firstValues, ([name, first]) => [name,
-    name !== "content-type" && name !== "location" &&
+function matchingHeaderNames(rawHeaders, matchesCredential) {
+  const omitted = new Set();
+  if (matchesCredential) {
+    for (let i = 0; i < rawHeaders.length; i += 2) {
+      const original = rawHeaders[i];
+      const originalMatches = matchesCredential(original);
+      const name = original.toLowerCase();
+      if (originalMatches || matchesCredential(name)) omitted.add(name);
+    }
+  }
+  return omitted;
+}
+
+function responseHeaders(response, firstValues, omitted) {
+  const values = [];
+  for (const [name, first] of firstValues) {
+    if (omitted.has(name)) continue;
+    values.push([name, name !== "content-type" && name !== "location" &&
       Object.hasOwn(response.headers, name) && typeof response.headers[name] === "string"
-      ? response.headers[name] : first,
-  ]);
+      ? response.headers[name] : first]);
+  }
+  return values;
 }
 
 function hasNoBody(code, response) {
@@ -68,16 +89,19 @@ function hasNoBody(code, response) {
     /^0+$/.test(response.headers["content-length"] ?? "");
 }
 
-/** @typedef {"timeout" | "body_limit_exceeded" | "network_error" | "unsupported_charset" | "invalid_utf8" | "invalid_body_encoding"} ReadFailure */
+/** @typedef {ReturnType<typeof transportFailure>["kind"] | "timeout" | "body_limit_exceeded" | "unsupported_content_encoding" | "unsupported_charset" | "invalid_utf8" | "invalid_body_encoding" | "endpoint_not_allowed"} ReadFailure */
 
 /**
  * @param {string} endpoint
  * @param {import("./read-config.js").ReadOptions} options
  * @param {AbortSignal} hostSignal
- * @param {{method: string, path: string, body?: Uint8Array}} [wire]
- * @returns {Promise<{code: number | null, headerValues: [string, string][] | null, body: string | null, responseTimeMs: number, failure: ReadFailure | null}>}
+ * @param {{method: string, path: string, body?: Uint8Array}} wire
+ * @param {(address: string, port: number, signal: AbortSignal) => Promise<boolean>} allowDestination
+ * @param {(text: string) => boolean} [matchesCredential] Only present for managed requests.
+ * @param {boolean} [verifyTls]
+ * @returns {Promise<{code: number | null, headerValues: [string, string][] | null, body: string | null, responseTimeMs: number, failure: ReadFailure | null, causeCode?: string}>}
  */
-export async function readHttp(endpoint, options, hostSignal, wire) {
+export async function readHttp(endpoint, options, hostSignal, wire, allowDestination, matchesCredential, verifyTls = true) {
   hostSignal.throwIfAborted();
   const url = new URL(endpoint);
   const deadline = new AbortController();
@@ -86,6 +110,8 @@ export async function readHttp(endpoint, options, hostSignal, wire) {
   const timer = setTimeout(() => deadline.abort(), options.timeoutMs);
 
   let exchange;
+  let socket;
+  let tlsSocket;
   let response;
   let code = null;
   let headerValues = null;
@@ -93,27 +119,64 @@ export async function readHttp(endpoint, options, hostSignal, wire) {
   let length = 0;
   let exceeded = false;
   let decoder;
+  // The catch below reads the last phase reached, including when an await rejects.
+  /** @type {Parameters<typeof transportFailure>[0]} */
+  let phase = "connect";
 
   function checkDeadline() {
     if (performance.now() - start >= options.timeoutMs) deadline.abort();
     signal.throwIfAborted();
   }
 
-  function finish(failure, body = null, stopped = performance.now()) {
+  /**
+   * @param {ReadFailure | null} failure
+   * @param {string | null} body
+   * @param {number} stopped
+   * @param {string} [causeCode]
+   */
+  function finish(failure, body = null, stopped = performance.now(), causeCode) {
     // The SDK suppresses responses (including errors) for an aborted MCP request.
     hostSignal.throwIfAborted();
-    return { code, headerValues, body, responseTimeMs: stopped - start, failure };
+    return { code, headerValues, body, responseTimeMs: stopped - start, failure, causeCode };
   }
 
   try {
     signal.throwIfAborted();
-    exchange = startRequest(url, options.headers, signal, wire);
+    const host = socketHostname(url);
+    const secure = url.protocol === "https:";
+    if (matchesCredential && !secure) return finish("connection_failed");
+    const port = Number(url.port || (secure ? 443 : 80));
+    socket = connect({ host, port, signal });
+    // The socket can fail while checking local state, before ClientRequest owns it.
+    socket.on("error", () => {});
+    await once(socket, "connect", { signal });
+    const address = socket.remoteAddress;
+    const actualPort = socket.remotePort;
+    if (!address || !actualPort || !await allowDestination(address, actualPort, signal)) {
+      return finish("endpoint_not_allowed");
+    }
+    checkDeadline();
+    if (socket.destroyed) return finish("connection_failed");
+    if (secure) {
+      // noinspection JSUnusedAssignment
+      phase = "tls";
+      tlsSocket = connectTls({ socket, host, rejectUnauthorized: verifyTls, ...(isIP(host) === 0 && { servername: host }) });
+      tlsSocket.on("error", () => {});
+      await once(tlsSocket, "secureConnect", { signal });
+      checkDeadline();
+    }
+    // noinspection JSUnusedAssignment
+    phase = "exchange";
+    exchange = startRequest(url, options.headers, signal, wire, tlsSocket ?? socket);
     response = await exchange.response;
+    // noinspection JSUnusedAssignment
+    phase = "read";
     hostSignal.throwIfAborted();
+    const omitted = matchingHeaderNames(response.rawHeaders, matchesCredential);
     const firstValues = firstFieldValues(response.rawHeaders);
 
     code = response.statusCode;
-    headerValues = responseHeaders(response, firstValues);
+    headerValues = responseHeaders(response, firstValues, omitted);
     if (wire?.method === "HEAD" || hasNoBody(code, response)) {
       checkDeadline();
       return finish(null, "");
@@ -122,7 +185,7 @@ export async function readHttp(endpoint, options, hostSignal, wire) {
     // Validate both declarations before reading or checking the elapsed time
     // again; a final header error takes precedence over our own deadline.
     const factories = contentDecoders(response.headers["content-encoding"]);
-    if (!factories) return finish("network_error");
+    if (!factories) return finish("unsupported_content_encoding");
     decoder = textDecoder(firstValues.get("content-type"));
     if (!decoder) return finish("unsupported_charset");
     checkDeadline();
@@ -151,16 +214,19 @@ export async function readHttp(endpoint, options, hostSignal, wire) {
       return finish(decoder.encoding === "utf-8" ? "invalid_utf8" : "invalid_body_encoding", null, stopped);
     }
     return finish(null, body, stopped);
-  } catch {
+  } catch (error) {
     hostSignal.throwIfAborted();
     const stopped = performance.now();
     const timedOut = deadline.signal.aborted || stopped - start >= options.timeoutMs;
-    const failure = exceeded ? "body_limit_exceeded" : timedOut ? "timeout" : "network_error";
-    const body = decoder && length > 0 ? decodePartial(Buffer.concat(chunks, length), decoder.encoding) : null;
-    return finish(failure, body, stopped);
+    const diagnostic = exceeded ? { kind: "body_limit_exceeded" } : timedOut ? { kind: "timeout" } : transportFailure(phase, error);
+    const body = !matchesCredential && decoder && length > 0
+      ? decodePartial(Buffer.concat(chunks, length), decoder.encoding) : null;
+    return finish(diagnostic.kind, body, stopped, diagnostic.causeCode);
   } finally {
     clearTimeout(timer);
     response?.destroy();
     exchange?.request.destroy();
+    tlsSocket?.destroy();
+    socket?.destroy();
   }
 }

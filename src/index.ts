@@ -1,41 +1,53 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import packageMetadata from "../package.json" with { type: "json" };
-import { initializeLocalData, reportMcpError, reportStartupError } from "./node-runtime.mjs";
-import { ReadConfigError, readStartupConfig } from "./read-config.js";
-import { readHttpRequestConfig } from "./http-request-config.js";
-import { registerHttpHandlers } from "./read-tool.js";
+import { httpInputBufferSize } from "./http-request.mjs";
+import { localData } from "./local-files.mjs";
+import { maxHttpBodyBytes } from "./local-settings.js";
+import { reportMcpError, reportStartupError } from "./node-runtime.mjs";
+import { registerHttpHandlers, settingsInstructions } from "./read-tool.js";
 import { serverConfigSchema } from "./schemas.js";
+import { panelDestinationGuard, runSettingsPanel, settingsLaunchMode, settingsPanelManager, warnSettings } from "./settings-panel.mjs";
+import { settingsStore } from "./settings-store.mjs";
+import { stdioInput } from "./stdio-input.mjs";
 
-function start() {
-  try {
-    // Node provides import.meta.url; the TypeScript ES-only lib does not declare it.
-    initializeLocalData((import.meta as { url: string }).url);
-  } catch {
-    reportStartupError("could not initialize the local-data directory");
-    return;
-  }
+async function start() {
+  // Node provides import.meta.url; the TypeScript ES-only lib does not declare it.
+  const entryUrl = (import.meta as { url: string }).url;
+  const directory = localData(entryUrl);
+  const mode = settingsLaunchMode();
+  if (mode) return runSettingsPanel(directory, mode);
 
   try {
-    const config = readStartupConfig();
-    const httpConfig = readHttpRequestConfig();
-    const transportOptions = config.endpoint === undefined ? undefined : { maxBufferSize: httpConfig.maxBufferSize };
+    const maxBufferSize = httpInputBufferSize(maxHttpBodyBytes);
+    if (maxBufferSize === undefined) return reportStartupError("startup failed");
+    const store = settingsStore(directory, warnSettings);
+    const panel = settingsPanelManager(directory, entryUrl);
+    const allowDestination = panelDestinationGuard(directory);
+    const initial = await store.recover();
+    if (initial.kind !== "ok") warnSettings("Settings could not be read or recovered.");
     const serverInfo = serverConfigSchema.parse({
       name: packageMetadata.name,
       version: packageMetadata.version,
     });
+    const input = stdioInput(maxBufferSize);
+    const transport = new StdioServerTransport(input.stream, undefined, { maxBufferSize });
     serveStdio(() => {
-      const server = new McpServer(serverInfo, { capabilities: { tools: {} } });
-      registerHttpHandlers(server.server, config, httpConfig);
+      const server = new McpServer(serverInfo, { capabilities: { tools: {} }, instructions: settingsInstructions });
+      registerHttpHandlers(server.server, store, panel, allowDestination);
       return server;
     }, {
-      transport: new StdioServerTransport(undefined, undefined, transportOptions),
+      transport,
       legacy: "serve",
       onerror: reportMcpError,
     });
-  } catch (error) {
-    reportStartupError(error instanceof ReadConfigError ? error.message : "startup failed");
+    const close = transport.onclose;
+    transport.onclose = () => { panel.close(); input.close(); close?.(); };
+    input.start();
+    void panel.url();
+  } catch {
+    reportStartupError("startup failed");
   }
 }
 
-start();
+void start();

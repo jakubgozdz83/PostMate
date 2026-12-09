@@ -5,11 +5,11 @@ date_created: 2026-12-01
 
 # HTTP requests
 
-**Status:** Implemented and verified (AS-IS)
+**Status:** Implemented and verified in Phase 2; configuration and prototype references below describe the original milestone.
 
 `http_request` is a Model Context Protocol (MCP) tool for sending HTTP requests to the same fixed startup endpoint as `prototype_http_get`.
 
-The planned [202 — Local settings UI](202_spec-design-local-settings-ui.md) replaces startup environment configuration and retires `prototype_http_get`. This document describes the implemented behavior before that milestone.
+[202 — Local settings UI](202_spec-design-local-settings-ui.md) supersedes the startup settings and discovery behavior here. It retires `prototype_http_get`, rejects configured queries, reads live settings for each call, and applies the transport formula below to the fixed 16 MiB ceiling. The HTTP methods, body formats, and response handling still apply.
 
 ## 1. Purpose & scope
 
@@ -27,8 +27,8 @@ This specification covers the entire **Build and inspect requests** item in Phas
 - **REQ-002 — Destination:** Use the endpoint from `POSTMATE_READ_URL`. The caller cannot supply or replace the initial URL, scheme, host, port, or path. The optional `query` argument only appends query parameters for the current call; it does not modify the configured URL for later calls.
 - **REQ-003 — No redirects or retries:** Make at most one HTTP request per call, as in the [prototype](104_spec-tool-end-to-end-read.md#redirect-policy). Treat every `3xx` as the final response; do not interpret `Location` as a destination. Do not automatically retry any method, including after a timeout or connection failure.
 - **REQ-004 — Request headers:** Reuse the [prototype's request header rules](104_spec-tool-end-to-end-read.md#request-headers). Reject `Host`, `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Keep-Alive`, `TE`, `Upgrade`, and `Expect` case-insensitively; the HTTP client controls these fields. Reject malformed headers and names that differ only in casing, even when their values match. Return `invalid_arguments` before sending a request. Send all other valid values without rewriting or applying the response header policy.
-- **SEC-001 — Secret values:** MCP tool arguments are visible to the calling side; they are not a private credential channel. Do not put secrets in the startup URL or in `query`, `headers`, or `body` arguments. [Authentication](200_spec-design-phase-2-general-http-client-and-user-approval.md#support-common-authentication) is separate: when implemented, PostMate adds the original credential values internally to the outbound request, not to the tool arguments, result, or diagnostics. Caller headers must not override server-managed credentials.
-- **SEC-002 — Result visibility:** Apply the [existing response header policy](104_spec-tool-end-to-end-read.md#response-header-policy) only to the HTTP response sent back as an MCP result. Header names remain visible; `Set-Cookie` values are always omitted and other values follow the response settings. Do not copy outgoing headers or request bodies into the result or diagnostics. The response body is not redacted; the remote API can echo request data in it.
+- **SEC-001 — Secret values:** MCP tool arguments are visible to the calling side; they are not a private credential channel. Do not put secrets in the endpoint or in `query`, `headers`, or `body` arguments. The [authentication contract](203_spec-tool-http-authentication.md) defines selection by non-secret alias and prevents caller headers from overriding managed credentials.
+- **SEC-002 — Result visibility:** Apply the [existing response header policy](104_spec-tool-end-to-end-read.md#response-header-policy) only to the HTTP response sent back as an MCP result. `Set-Cookie` values are always omitted and other values follow the response settings. Do not copy outgoing headers or request bodies into the result or diagnostics. By default header names remain visible and the body is not redacted; [203](203_spec-tool-http-authentication.md#responses-with-a-managed-credential) adds literal filtering for managed calls.
 - **REQ-005 — Deadline and cancellation:** Apply one deadline to the HTTP exchange, including sending the request body and reading the response. Apply the response body limit in REQ-006. Use the [existing cancellation and transport-closure behavior](104_spec-tool-end-to-end-read.md#cancellation-and-transport-closure): stop the upload or response read without sending a late reply. For `HEAD`, complete after the final headers without applying the response body limit to the advertised `Content-Length` or decoding a body. A timeout, connection failure, or cancellation does not prove that a write had no effect.
 - **REQ-006 — HTTP body size:** Apply the configured HTTP body limit separately to the request and response, regardless of method. The built-in default is 10 MiB (10,485,760 bytes); the startup setting may raise or lower it. Count actual body bytes, not characters, HTTP headers, transfer framing, or the MCP message size. A body exactly at its effective limit is within the limit.
 - **SEC-003 — Write availability:** Once the endpoint is configured, all seven methods are available. PostMate does not require a separate write enablement setting or per-request approval. The MCP host may apply its own controls. Do not advertise `http_request` as read-only. Configure it only where writes from the calling MCP host are acceptable; a fixed URL restricts the destination, not what the API does with the request.
@@ -64,6 +64,7 @@ Advertise a strict input object and validate calls without coercion or partial o
 | Field | Contract |
 | --- | --- |
 | `method` | Exactly `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, or `DELETE`, in uppercase. |
+| `credentialAlias` | Non-secret alias of a saved profile. Omit for No Auth. See [203](203_spec-tool-http-authentication.md) for validation and response rules. |
 | `query` | Array of two-element `[name, value]` string pairs. Preserve the serialized query of the validated startup URL exactly. Append the new pairs in order, using `application/x-www-form-urlencoded` encoding only for those pairs. Do not decode or re-encode the existing query. If `query` is omitted or empty, send the startup URL unchanged. |
 | `headers` | Object mapping HTTP field names to string values. When omitted or empty, send no custom headers. Apply REQ-004 and the body-specific `Content-Type` rules below. |
 | `body` | A strict object selected by `type`. Allowed only for `POST`, `PUT`, and `PATCH`. When omitted, send no body and add no default `Content-Type`. |
@@ -92,18 +93,40 @@ Preserve repeated query names, including when a supplied pair has the same name 
 
 ### MCP tool output
 
-Reuse the [eight-field structured result](104_spec-tool-end-to-end-read.md#result): `code`, `headers`, `headerPolicy`, `body`, `bodyPolicy`, `responseTimeMs`, `responseTimeoutPolicy`, and `error`. Return it in `structuredContent` with `content: []`. A completed `HEAD` returns `body: ""`. Other responses use the existing text decoding and partial-read rules; do not parse or reformat JSON or XML. A completed HTTP response is not a PostMate error solely because of its HTTP status, including `3xx`, `4xx`, and `5xx`.
+Reuse the [eight-field structured result](104_spec-tool-end-to-end-read.md#result): `code`, `headers`, `headerPolicy`, `body`, `bodyPolicy`, `responseTimeMs`, `responseTimeoutPolicy`, and `error`. Return it in `structuredContent` with `content: []`. A completed `HEAD` returns `body: ""`. Other responses use the existing text decoding and partial-read rules, except that [managed calls](203_spec-tool-http-authentication.md#responses-with-a-managed-credential) omit incomplete bodies. Do not parse or reformat JSON or XML. A completed HTTP response is not a PostMate error solely because of its HTTP status, including `3xx`, `4xx`, and `5xx`.
 
-For `http_request`, `bodyPolicy.limitBytes` reports the effective response limit. Its `hint` must describe `POSTMATE_HTTP_MAX_BODY_BYTES`, the 10 MiB built-in default, and that `maxResponseBodyBytes` can only lower the response limit for one call. Do not reuse the prototype's body-limit hint.
+For `http_request`, `bodyPolicy.limitBytes` reports the effective response limit. Its `hint` describes the saved `httpBodyLimitBytes`, the 10 MiB built-in default, and that `maxResponseBodyBytes` can only lower the response limit for one call.
 
 Keep [MCP protocol errors separate from structured tool failures](104_spec-tool-end-to-end-read.md#request-and-argument-validation) and reuse the [prototype's failure contract](104_spec-tool-end-to-end-read.md#failed-results). If an argument fails validation, send no HTTP request and return `invalid_arguments`, with `isError: true`, startup defaults in the policy fields, and `code`, `headers`, `body`, and `responseTimeMs` set to `null`. Use the message `Invalid arguments for http_request. Check the tool input schema.` Do not echo the URL, supplied headers, request body, or raw exception details in diagnostics or failure messages.
+
+#### Transport and response diagnostics
+
+`error` is `null` for a completed HTTP response, even when the API returns `4xx` or `5xx`. Otherwise, use `error.kind` for the PostMate failure, `error.message` for fixed human-readable guidance, and optional `error.causeCode` for an exact Node.js error code selected from a fixed allowlist. An unrecognized cause gets a phase-specific failure without `causeCode`. Never copy raw exception messages, URLs, certificate details, stacks, or parser packets into tool results or PostMate diagnostics.
+
+| `error.kind` | Meaning and examples |
+| --- | --- |
+| `dns_lookup_failed` | Hostname resolution failed, e.g. `ENOTFOUND` or `EAI_AGAIN`. |
+| `connection_refused`, `connection_unreachable`, `connection_failed` | TCP could not connect; distinguish refusal (`ECONNREFUSED`), an unreachable peer or network, and other connection failures. |
+| `tls_certificate_untrusted` | Node could not establish trust in the certificate chain, e.g. `UNABLE_TO_VERIFY_LEAF_SIGNATURE`. Explain setting `NODE_EXTRA_CA_CERTS` for a private CA in the MCP launch environment and restarting. |
+| `tls_hostname_mismatch` | Certificate does not cover the configured name or IP (`ERR_TLS_CERT_ALTNAME_INVALID`). |
+| `tls_certificate_expired`, `tls_certificate_not_yet_valid`, `tls_certificate_invalid` | The certificate is expired, not valid yet, or invalid for another recognized reason, such as revocation. |
+| `tls_handshake_failed` | Other failure during TLS negotiation. An HTTPS request sent to a plaintext HTTP port can produce `ERR_SSL_WRONG_VERSION_NUMBER` or `ERR_SSL_PACKET_LENGTH_TOO_LONG`, depending on OpenSSL. |
+| `http_exchange_failed` | Connection or HTTP parser failed before final response headers. |
+| `response_read_failed`, `response_decompression_failed` | Headers arrived but the body transfer or decompression failed. |
+| `unsupported_content_encoding` | `Content-Encoding` is malformed or specifies an unsupported coding. Check before the charset. |
+
+Keep the existing timeout, body-limit, text-decoding, and preflight failures, including cancellation and deadline precedence. For connection failures without final headers, `code`, `headers`, and `body` are `null`; do not put PostMate or Node diagnostic codes in `code`. After final headers, retain the received status and apply the ordinary header visibility rules and [credential redaction](203_spec-tool-http-authentication.md#responses-with-a-managed-credential). Keep a valid decoded partial prefix only for unmanaged transfer, decompression, timeout, or body-limit failures when available; incomplete managed bodies are omitted. Unsupported content encoding and decoding failures return `body: null`.
+
+#### TLS launch policy
+
+Verify HTTPS certificates and hostnames by default. Node.js reads `NODE_EXTRA_CA_CERTS` at process startup; set it to a trusted CA certificate file in PEM format in the MCP server launch environment. Changing it requires restarting the MCP server, not saving the panel. For local development only, `NODE_TLS_REJECT_UNAUTHORIZED=0` explicitly disables certificate and hostname checks for every HTTPS request, including calls with a managed credential. A peer could impersonate the configured server and obtain the credential. Unset the variable and restart to restore verification. Neither setting is an MCP tool argument or a PostMate settings-file field. The managed credential rules in [203](203_spec-tool-http-authentication.md#requirements-and-constraints) otherwise still apply.
 
 #### Early final responses
 
 If a final HTTP response arrives before the request body has finished sending, read it without waiting for the upload to finish. Apply the same deadline, cancellation, header filtering, and response body rules as for any other response.
 
 - If the response is fully read and successfully decoded, return its status, filtered headers, and body with `error: null`. Unsent request bytes or a write error must not turn that completed response into a tool failure.
-- If the response cannot be fully read, retain the received status and filtered headers. Report the applicable [response failure](104_spec-tool-end-to-end-read.md#failed-results), such as `network_error` or `timeout`, with any valid partial body allowed by that contract.
+- If the response cannot be fully read, retain the received status and filtered headers. Report the applicable [response failure](#transport-and-response-diagnostics), such as `response_read_failed` or `timeout`, with any valid partial body allowed by that contract.
 - Release the remaining upload resources without delaying the result. Do not retry or send a follow-up request. Host cancellation still aborts the exchange without a tool result.
 
 ## 5. Acceptance criteria
@@ -122,7 +145,8 @@ If a final HTTP response arrives before the request body has finished sending, r
 - **AC-008 — Default HTTP body limit:** With no startup override or per-call body limit, send a raw Base64 `POST` through MCP over `stdio` and assert that the fixture receives all 10,485,760 decoded bytes. Send one additional decoded byte and expect `invalid_arguments` without an HTTP request. Verify that both `GET` and `POST` accept responses with exactly 10 MiB of valid text bytes and report `body_limit_exceeded` for one additional byte. Use a compressed response to verify that the limit counts decompressed bytes.
 - **AC-009 — Configured HTTP body limit:** Set `POSTMATE_HTTP_MAX_BODY_BYTES` below 10 MiB and verify both limits use the configured value. Then set it above 10 MiB and verify that a request and a response larger than 10 MiB succeed within the configured limit. Verify that a smaller `maxResponseBodyBytes` changes only the response limit, a larger override returns `invalid_arguments` before sending, and invalid startup settings prevent startup without being echoed. Verify that the prototype's response limit is unchanged. Run the [HTTP body-limit edge cases](#http-body-limit-edge-cases) at small configured limits as well as the real default boundary in AC-008.
 - **AC-010 — MCP transport buffer:** Set the startup HTTP body limit to 2 MiB. Send a raw UTF-8 body at that limit whose control characters expand to six bytes each in JSON-RPC and verify that the fixture receives only the original 2 MiB of body bytes. The serialized call exceeds the SDK's old default and must still reach the tool. Separately, exceed the derived input buffer and verify a fixed transport diagnostic, no tool result, and no HTTP request.
-- **AC-011 — Early final responses:** Send a `POST` whose upload is still in progress when the fixture returns a complete `413` with a short text body. Verify that PostMate returns `code: 413`, that body, and `error: null` without waiting for the fixture to consume the rest of the upload. Repeat with the fixture flushing the `413` headers, sending only part of its declared response body, then closing the connection. Verify that PostMate retains `code: 413` and the filtered headers and returns `network_error`. Assert that neither case triggers a second HTTP request.
+- **AC-011 — Early final responses:** Send a `POST` whose upload is still in progress when the fixture returns a complete `413` with a short text body. Verify that PostMate returns `code: 413`, that body, and `error: null` without waiting for the fixture to consume the rest of the upload. Repeat with the fixture flushing the `413` headers, sending only part of its declared response body, then closing the connection. Verify that PostMate retains `code: 413` and the filtered headers and returns `response_read_failed`. Assert that neither case triggers a second HTTP request.
+- **AC-012 — Transport diagnostics:** Check that a refused TCP connection, wrong HTTPS port, untrusted certificate, certificate name mismatch, and expired or not-yet-valid certificates have distinct diagnostic kinds and recognized cause codes. A malformed HTTP response must not expose raw parser data. Exercise malformed `Content-Encoding` and decompression failures and verify that received status and filtered headers remain available. Use local fixtures, not live APIs.
 
 ## 6. Test automation strategy
 

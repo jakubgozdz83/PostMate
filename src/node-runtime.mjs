@@ -1,19 +1,15 @@
-import { mkdirSync } from "node:fs";
+import { Buffer } from "node:buffer";
 import { validateHeaderName, validateHeaderValue } from "node:http";
 import process from "node:process";
 import { TextDecoder } from "node:util";
 
-/** @param {string} entryUrl */
-export function initializeLocalData(entryUrl) {
-  mkdirSync(new URL("./local-data/", entryUrl), { recursive: true });
-}
+// This is a Node launch setting, not a PostMate setting or an MCP argument.
+export const verifyTlsAtStartup = process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0";
 
-/** @param {string} name @returns {string | undefined} */
-export function readEnvironment(name) {
-  return process.env[name];
-}
-
-/** @param {string} input @returns {string | undefined} */
+/**
+ * @param {string} input
+ * @returns {string | undefined}
+ */
 export function parseReadEndpoint(input) {
   if (!/^https?:\/\/[^/?#@\\]+(?:[/?]|$)/i.test(input) || /[#\\\s\x00-\x1f\x7f]/u.test(input)) {
     return undefined;
@@ -21,7 +17,30 @@ export function parseReadEndpoint(input) {
   return URL.parse(input)?.href;
 }
 
-/** @param {string} name @param {string} value */
+/**
+ * @param {string} endpoint
+ * @param {string} origin
+ */
+export function matchesHttpsOrigin(endpoint, origin) {
+  const url = new URL(endpoint);
+  return url.protocol === "https:" && url.origin === origin;
+}
+
+/** @param {URL} url A parsed URL. Node socket APIs expect IPv6 addresses without brackets. */
+export function socketHostname(url) {
+  const host = url.hostname;
+  return host.startsWith("[") ? host.slice(1, -1) : host;
+}
+
+/** @param {string} value */
+export function utf8Base64(value) {
+  return Buffer.from(value, "utf8").toString("base64");
+}
+
+/**
+ * @param {string} name
+ * @param {string} value
+ */
 export function isValidHttpHeader(name, value) {
   try {
     validateHeaderName(name);

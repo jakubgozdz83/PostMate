@@ -9,20 +9,22 @@ date_created: 2026-11-30
 
 ## Purpose and scope
 
-Define the baseline rules for what can enter or leave the local Model Context Protocol (MCP) server and which credential metadata shapes it validates. The [optional read tool](104_spec-tool-end-to-end-read.md) adds an outbound HTTP path without adding a credential-loading backend.
+Define the baseline rules for what can enter or leave the local Model Context Protocol (MCP) server and which credential metadata shapes it validates. [HTTP requests](201_spec-tool-read-only-http-requests.md) and [managed authentication](203_spec-tool-http-authentication.md) define the outbound API path.
 
 ## Runtime trust boundaries
 
 | Boundary | Requirement |
 | --- | --- |
 | Application configuration | Use the package manifest for server identity as specified in [Build and run](101_spec-infrastructure-build-and-run.md). Do not load application configuration from the working directory or other workspace files, and do not accept it through MCP. |
+| TLS launch environment | The local operator can extend Node's trust with `NODE_EXTRA_CA_CERTS`. The `NODE_TLS_REJECT_UNAUTHORIZED=0` development exception disables server identity verification even for requests with saved credentials; an impersonating peer could capture them. Neither setting is writable over MCP. See [201](201_spec-tool-read-only-http-requests.md#tls-launch-policy). |
 | Protocol I/O | Receive MCP traffic on `stdin`. Reserve `stdout` for MCP messages; do not write diagnostics or launch banners there. |
 | SDK diagnostics | Route MCP protocol and transport errors to `stderr`. For each invocation of `reportMcpError`, write `PostMate: MCP protocol or transport error.` followed by a newline. Do not include the error object, stack trace, raw input, or credential data. This is the SDK error callback, not a general handler for every process error. |
-| Credentials | Keep credential values configured outside MCP out of MCP input and output. The skeleton does not read credential values. This boundary is not an operating-system sandbox: it does not isolate credentials from other processes running with the same permissions. |
+| HTTP tool failures | Return the [structured diagnostic](201_spec-tool-read-only-http-requests.md#transport-and-response-diagnostics) with fixed guidance and an allowlisted Node cause code if recognized. Do not forward exception messages, stacks, or raw network details. |
+| Credentials | Configure values through the local panel, not MCP. `http_request` accepts only a non-secret alias for a saved profile and requires a matching configured HTTPS origin even when the local operator disables TLS verification. It filters literal reflections under [203](203_spec-tool-http-authentication.md#responses-with-a-managed-credential). This boundary is not an operating-system sandbox: it does not isolate credentials from other processes running with the same permissions. |
 
 ## Credential metadata contracts
 
-These Zod schemas can be validated independently. They are not live MCP inputs or a credential store, and validation does not look up any alias or read an environment variable.
+These original metadata schemas can be validated independently. They are not live MCP inputs or a credential store, and validation does not look up any alias or read an environment variable. [202](202_spec-design-local-settings-ui.md#settings-file-fields) and [203](203_spec-tool-http-authentication.md#interfaces-and-data-contracts) describe the live settings and tool contracts.
 
 ### `credentialProfilesSchema`
 
