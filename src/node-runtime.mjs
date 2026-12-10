@@ -3,8 +3,45 @@ import { validateHeaderName, validateHeaderValue } from "node:http";
 import process from "node:process";
 import { TextDecoder } from "node:util";
 
+export { Buffer };
+export { createHash, randomBytes } from "node:crypto";
+export { URL } from "node:url";
+
+export const monotonicNow = () => performance.now();
+
+/** @template T @param {Promise<T>} pending @param {AbortSignal} signal @returns {Promise<T>} */
+export async function waitForSignal(pending, signal) {
+  let abort;
+  try {
+    return await Promise.race([pending, new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    })]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 // This is a Node launch setting, not a PostMate setting or an MCP argument.
 export const verifyTlsAtStartup = process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0";
+
+/** @param {string} url @returns {string[] | null} */
+export function urlQueryKeys(url) {
+  const parsed = URL.parse(url);
+  return parsed ? [...parsed.searchParams.keys()] : null;
+}
+
+/** @param {string} raw */
+export function loopbackCallbackTarget(raw) {
+  const match = /^http:\/\/(127(?:\.[0-9]{1,3}){3}|\[::1\]):([1-9][0-9]{0,4})(\/[^?#]*)$/u.exec(raw);
+  if (!match || /[\\\s\u0000-\u001f\u007f]|%(?![\da-f]{2})/iu.test(raw)) return;
+  const [, ip, port, path] = match;
+  const url = URL.parse(raw);
+  // Reject alternate IP spellings and paths the browser would normalize.
+  if (!url || url.hostname !== ip || url.pathname !== path) return;
+  return { address: socketHostname(url), port: Number(port), path, host: url.host };
+}
 
 export const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",

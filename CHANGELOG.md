@@ -6,6 +6,11 @@ Notable changes to PostMate are recorded here.
 
 ### Added
 
+- Add separate Connection, HTTP Policies, and Credential Profiles views to the local settings panel. Review changes before saving without probing the API. HTTP Policies shows defaults and per-call overrides and preserves an empty response header allowlist. Credential Profiles adds mode-specific forms, explicit credential reveal, and instance-local OAuth session controls. The classic forms remain available.
+- Add HTTP Digest Auth profiles with verified HTTPS, SHA-256 and SHA-512/256 (including session variants), and opt-in legacy MD5. A Digest read can answer one challenge; a write requires a matching challenge from a successful read in the same MCP instance and is never retried.
+- Add opt-in OAuth 2.0 Password Credentials for legacy integrations. The confirmed token endpoint alone receives the username and password; `http_request` sends only the access token to the matching API origin and never falls back to another grant.
+- Add OAuth 2.0 Authorization Code with S256 PKCE for public and confidential clients. The embedded panel signs in through a one-time loopback callback; on-demand refresh and local sign-out are isolated to the MCP instance.
+- Support OAuth 2.0 Client Credentials for `http_request` aliases. Confirm the token endpoint in the local panel, verify HTTPS for both requests, and reuse an unexpired access token only within the same MCP process and profile revision.
 - Add a loopback-only settings panel for confirmed configuration changes and local management of plaintext credential profiles. Keep five committed revisions for automatic recovery. MCP can return a verified panel link without exposing saved credentials.
 - Let `http_request` select saved Bearer, Basic, or header API key credentials by alias for a matching HTTPS origin. Verify TLS by default, redact literal credential reflections in results, and omit incomplete authenticated response bodies.
 - Add `http_request` for seven HTTP methods against the fixed startup endpoint, with ordered query parameters, custom headers, and JSON, form, multipart, or raw request bodies. It reuses structured responses and cancellation, never follows redirects or retries, and derives the MCP input buffer from a separately configurable HTTP body limit.

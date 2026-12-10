@@ -89,7 +89,7 @@ function hasNoBody(code, response) {
     /^0+$/.test(response.headers["content-length"] ?? "");
 }
 
-/** @typedef {ReturnType<typeof transportFailure>["kind"] | "timeout" | "body_limit_exceeded" | "unsupported_content_encoding" | "unsupported_charset" | "invalid_utf8" | "invalid_body_encoding" | "endpoint_not_allowed"} ReadFailure */
+/** @typedef {ReturnType<typeof transportFailure>["kind"] | "timeout" | "body_limit_exceeded" | "unsupported_content_encoding" | "unsupported_charset" | "invalid_utf8" | "invalid_body_encoding" | "endpoint_not_allowed" | "token_acquisition_failed" | "digest_challenge_required"} ReadFailure */
 
 /**
  * @param {string} endpoint
@@ -97,7 +97,9 @@ function hasNoBody(code, response) {
  * @param {AbortSignal} hostSignal
  * @param {{method: string, path: string, body?: Uint8Array}} wire
  * @param {(address: string, port: number, signal: AbortSignal) => Promise<boolean>} allowDestination
- * @param {{matchesCredential?: (text: string) => boolean, verifyTls?: boolean, requireHttps?: boolean}} [policy]
+ * @param {{matchesCredential?: (text: string) => boolean, verifyTls?: boolean, requireHttps?: boolean,
+ * expiresAt?: number, authorizedUntil?: number, maxWireBodyBytes?: number,
+ * beforeRequest?: (signal: AbortSignal) => Promise<boolean>, onHeaders?: (response: import('node:http').IncomingMessage) => boolean | void}} [policy]
  * @returns {Promise<{code: number | null, headerValues: [string, string][] | null, body: string | null, responseTimeMs: number, failure: ReadFailure | null, causeCode?: string}>}
  */
 export async function readHttp(endpoint, options, hostSignal, wire, allowDestination, policy = {}) {
@@ -107,7 +109,8 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
   const deadline = new AbortController();
   const signal = AbortSignal.any([hostSignal, deadline.signal]);
   const start = performance.now();
-  const timer = setTimeout(() => deadline.abort(), options.timeoutMs);
+  const expiresAt = policy.expiresAt ?? start + options.timeoutMs;
+  const timer = setTimeout(() => deadline.abort(), Math.max(0, expiresAt - start));
 
   let exchange;
   let socket;
@@ -124,7 +127,7 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
   let phase = "connect";
 
   function checkDeadline() {
-    if (performance.now() - start >= options.timeoutMs) deadline.abort();
+    if (performance.now() >= expiresAt) deadline.abort();
     signal.throwIfAborted();
   }
 
@@ -141,7 +144,7 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
   }
 
   try {
-    signal.throwIfAborted();
+    checkDeadline();
     const host = socketHostname(url);
     const secure = url.protocol === "https:";
     if (requireHttps && !secure) return finish("connection_failed");
@@ -165,6 +168,14 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
       await once(tlsSocket, "secureConnect", { signal });
       checkDeadline();
     }
+    if (policy.authorizedUntil !== undefined && performance.now() >= policy.authorizedUntil) {
+      return finish("token_acquisition_failed");
+    }
+    if (policy.beforeRequest) {
+      const allowed = await policy.beforeRequest(signal);
+      checkDeadline();
+      if (!allowed) return finish("digest_challenge_required");
+    }
     // noinspection JSUnusedAssignment
     phase = "exchange";
     exchange = startRequest(url, options.headers, signal, wire, tlsSocket ?? socket);
@@ -172,6 +183,11 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
     // noinspection JSUnusedAssignment
     phase = "read";
     hostSignal.throwIfAborted();
+    if (policy.onHeaders?.(response)) {
+      // A consumed challenge is not the final API response, even if the deadline has elapsed.
+      checkDeadline();
+      return finish(null);
+    }
     const omitted = matchingHeaderNames(response.rawHeaders, matchesCredential);
     const firstValues = firstFieldValues(response.rawHeaders);
 
@@ -190,7 +206,19 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
     if (!decoder) return finish("unsupported_charset");
     checkDeadline();
 
-    await pipeline(response, ...factories.map((factory) => factory()), async (source) => {
+    const wireStages = policy.maxWireBodyBytes === undefined ? [] : [async function* (source) {
+      let bytes = 0;
+      for await (const chunk of source) {
+        checkDeadline();
+        bytes += chunk.length;
+        if (bytes > policy.maxWireBodyBytes) {
+          exceeded = true;
+          throw new Error("Wire body limit exceeded");
+        }
+        yield chunk;
+      }
+    }];
+    await pipeline(response, ...wireStages, ...factories.map((factory) => factory()), async (source) => {
       for await (const chunk of source) {
         checkDeadline();
         const remaining = options.maxResponseBodyBytes - length;
@@ -217,7 +245,7 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
   } catch (error) {
     hostSignal.throwIfAborted();
     const stopped = performance.now();
-    const timedOut = deadline.signal.aborted || stopped - start >= options.timeoutMs;
+    const timedOut = deadline.signal.aborted || stopped >= expiresAt;
     const diagnostic = exceeded ? { kind: "body_limit_exceeded" } : timedOut ? { kind: "timeout" } : transportFailure(phase, error);
     const body = !matchesCredential && decoder && length > 0
       ? decodePartial(Buffer.concat(chunks, length), decoder.encoding) : null;

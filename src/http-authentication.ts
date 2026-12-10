@@ -1,5 +1,7 @@
-import type { Settings } from "./local-settings.js";
+import type { DigestProfile, OAuthProfile, Settings } from "./local-settings.js";
+import { isOAuthProfile } from "./local-settings.js";
 import { escapeHtml, utf8Base64 } from "./node-runtime.mjs";
+import { oauthCredentialLiterals } from "./oauth-client.mjs";
 
 const marker = "[REDACTED]";
 type Range = [start: number, end: number];
@@ -86,7 +88,7 @@ function literalRedaction(values: string[]) {
 
 export type CredentialRedaction = ReturnType<typeof literalRedaction>;
 
-export function managedCredential(profile: Settings["credentials"][string]) {
+export function managedCredential(profile: Exclude<Settings["credentials"][string], OAuthProfile | DigestProfile>) {
   if (profile.mode === "apiKey") {
     return { name: profile.headerName, value: profile.key };
   }
@@ -96,9 +98,17 @@ export function managedCredential(profile: Settings["credentials"][string]) {
   return { name: "Authorization", value: `Basic ${utf8Base64(`${profile.username}:${profile.password}`)}` };
 }
 
-export function credentialRedaction(credentials: Settings["credentials"]): CredentialRedaction | undefined {
-  const literals: string[] = [];
+export function credentialRedaction(credentials: Settings["credentials"], extra: string[] = []): CredentialRedaction | undefined {
+  const literals = [...extra];
   for (const profile of Object.values(credentials)) {
+    if (isOAuthProfile(profile)) {
+      literals.push(...oauthCredentialLiterals(profile));
+      continue;
+    }
+    if (profile.mode === "digest") {
+      literals.push(profile.username, profile.username.normalize("NFC"), profile.password, profile.password.normalize("NFC"));
+      continue;
+    }
     const { value } = managedCredential(profile);
     if (profile.mode === "basic") {
       literals.push(profile.username, profile.password, `${profile.username}:${profile.password}`, value.slice("Basic ".length));
@@ -107,6 +117,6 @@ export function credentialRedaction(credentials: Settings["credentials"]): Crede
     }
     literals.push(value);
   }
-  if (literals.length === 0) return undefined;
+  if (literals.length === 0 && Object.keys(credentials).length === 0) return undefined;
   return literalRedaction(literals.flatMap((text) => [text, escapeHtml(text), JSON.stringify(text).slice(1, -1)]));
 }

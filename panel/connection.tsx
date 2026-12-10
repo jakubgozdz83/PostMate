@@ -1,0 +1,87 @@
+import { useEffect, useRef } from "react";
+import { createRoot } from "react-dom/client";
+import { useConnection } from "./connection-state";
+import { CredentialProfiles } from "./credential-profiles";
+import { HttpPolicies } from "./http-policies";
+import { SaveFeedback, SettingsLayout } from "./settings-layout";
+import "./connection.css";
+
+const display = (endpoint: string | null) => endpoint ?? "No endpoint configured";
+
+function Connection() {
+  const c = useConnection();
+  const input = useRef<HTMLInputElement>(null);
+  const reviewHeading = useRef<HTMLHeadingElement>(null);
+  const message = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (c.issue?.field) input.current?.focus();
+    else if (c.issue || c.notice) message.current?.focus();
+    else if (c.review) reviewHeading.current?.focus();
+  }, [c.issue, c.notice, c.review]);
+
+  function editAgain() {
+    c.back();
+    // The editor mounts again when the reviewed values are dismissed.
+    requestAnimationFrame(() => input.current?.focus());
+  }
+
+  return <SettingsLayout title="Connection" dirty={c.dirty} saving={c.busy === "saving"}>
+        <p className="pm-lead">Choose the API endpoint PostMate uses for new HTTP requests.</p>
+        <section className="pm-card pm-snapshot" aria-labelledby="saved-title">
+          <div className="pm-card-head">
+            <h2 id="saved-title">Saved endpoint</h2>
+            <span className="pm-status" data-ready={!!c.saved?.endpoint}>
+              {c.saved ? c.saved.endpoint ? "Configured" : "Not configured" : c.busy ? "Loading" : "Settings unavailable"}
+            </span>
+          </div>
+          <p className="pm-value">{c.saved ? display(c.saved.endpoint) : "—"}</p>
+          <p className="pm-muted">Saving an address does not test whether the API is reachable.</p>
+        </section>
+
+        <SaveFeedback state={c} savedLabel="Endpoint saved." message={message} />
+
+        {c.saved && (c.review ? <section className="pm-card" aria-labelledby="review-title" aria-busy={c.busy === "saving"}>
+          <h2 id="review-title" ref={reviewHeading} tabIndex={-1}>Review endpoint change</h2>
+          <dl className="pm-diff">
+            <div><dt>Currently saved</dt><dd>{display(c.review.previous)}</dd></div>
+            <div className="pm-proposed"><dt>After saving</dt><dd>{display(c.review.proposed)}</dd></div>
+          </dl>
+          <p className="pm-muted">This applies to new calls in every MCP instance using this installation, including writes. Recovery can restore earlier settings.</p>
+          <div className="pm-actions">
+            <button type="button" onClick={() => void c.save()} disabled={!!c.busy || c.issue?.reload}>
+              {c.busy === "saving" ? "Saving…" : "Confirm and save"}
+            </button>
+            <button type="button" className="pm-secondary" onClick={editAgain} disabled={!!c.busy}>Back to edit</button>
+          </div>
+        </section> : <form className="pm-card" onSubmit={event => { event.preventDefault(); void c.reviewChanges(); }} aria-labelledby="editor-title">
+          <div className="pm-card-head">
+            <h2 id="editor-title">Edit endpoint</h2>
+            {c.dirty && <span className="pm-status">Unsaved changes</span>}
+          </div>
+          <label htmlFor="api-endpoint">API endpoint</label>
+          <input ref={input} id="api-endpoint" inputMode="url" autoComplete="off" spellCheck={false} maxLength={8192}
+            value={c.draft?.endpoint ?? ""} placeholder="https://api.example.com/items" onChange={event => c.change("endpoint", event.target.value)}
+            readOnly={!!c.busy || c.issue?.reload} aria-invalid={!!c.issue?.field}
+            aria-describedby={`endpoint-hint${c.issue?.field ? " endpoint-error" : ""}`} />
+          <p id="endpoint-hint" className="pm-muted">Use HTTP or HTTPS without login information, a query, or a fragment. Leave blank to clear the endpoint. Do not put secrets in the path.</p>
+          {c.issue?.field && <p id="endpoint-error" className="pm-field-error" role="alert">{c.issue.message}</p>}
+          <div className="pm-actions">
+            <button type="submit" disabled={!c.dirty || !!c.busy || c.issue?.reload}>
+              {c.busy === "reviewing" ? "Checking settings…" : "Review change"}
+            </button>
+            {c.dirty && <button type="button" className="pm-secondary" disabled={!!c.busy} onClick={c.discard}>Discard changes</button>}
+          </div>
+        </form>)}
+        <details className="pm-help">
+          <summary>HTTPS and private certificates</summary>
+          <p>Saved credentials require the exact trusted HTTPS origin configured on the profile. For a private certificate authority, set <code>NODE_EXTRA_CA_CERTS</code> in PostMate’s launch environment and restart it. This panel does not change TLS settings.</p>
+        </details>
+  </SettingsLayout>;
+}
+
+const mount = document.getElementById("connection-root");
+if (mount) {
+  const path = window.location.pathname;
+  createRoot(mount).render(path === "/http-policies" ? <HttpPolicies /> : path === "/credential-profiles" ? <CredentialProfiles /> : <Connection />);
+}

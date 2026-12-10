@@ -1,19 +1,27 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { atomicWrite, processExists, readOptional, removeOptional, syncDirectory, withLocalLock } from "./local-files.mjs";
-import { defaultSettings, settingsSchema } from "./local-settings.js";
+import { alias, defaultSettings, isOAuthProfile, settingsSchema } from "./local-settings.js";
 
 const active = "settings.json";
 const prepared = ".settings-prepared";
 const committed = ".settings-committed";
 const sequence = ".settings-sequence";
+const revisionsFile = ".settings-credential-revisions";
 const retain = 5;
 const json = (data) => `${JSON.stringify(data, null, 2)}\n`;
-const journal = z.strictObject({ revision: z.number().int().min(1), settings: settingsSchema });
-/** @typedef {{kind: "ok", settings: import('./local-settings.js').Settings, stamp: string}} Snapshot */
+const snapshotStamp = (n, raw) => createHash("sha256").update(`${n}\0`).update(raw).digest("hex");
+const revisionsSchema = z.record(alias, z.string().min(1).max(64));
+const revisionsLedger = z.strictObject({ fingerprint: z.string(), revisions: revisionsSchema });
+const journal = z.strictObject({ revision: z.number().int().min(1), settings: settingsSchema, revisions: revisionsSchema.optional() });
+/** @typedef {{kind: "ok", settings: import('./local-settings.js').Settings, stamp: string, credentialRevisions: Record<string, string>}} Snapshot */
 /** @typedef {Snapshot | {kind: "missing" | "invalid" | "unavailable"}} ReadState */
+
+function revisionedProfiles(settings) {
+  return Object.entries(settings.credentials).filter(([, profile]) => isOAuthProfile(profile) || profile.mode === "digest");
+}
 
 /**
  * @template T
@@ -77,6 +85,13 @@ export function settingsStore(directory, warn = () => {}) {
     return n;
   }
 
+  async function activeFingerprint(stamp) {
+    // An atomic restore can put back identical bytes and sequence. In that
+    // case it must still invalidate tokens bound to the earlier active file.
+    const { ino, mtimeNs, ctimeNs } = await stat(join(directory, active), { bigint: true });
+    return createHash("sha256").update(`${stamp}:${ino}:${mtimeNs}:${ctimeNs}`).digest("hex");
+  }
+
   /**
    * @param {number} n
    * @returns {Promise<ReadState>}
@@ -86,14 +101,27 @@ export function settingsStore(directory, warn = () => {}) {
     if (raw === undefined) return { kind: "missing" };
     const settings = decode(raw, settingsSchema);
     if (!settings) return { kind: "invalid" };
-    const stamp = createHash("sha256").update(`${n}\0`).update(raw).digest("hex");
-    return { kind: "ok", settings, stamp };
+    const stamp = snapshotStamp(n, raw);
+    const entries = revisionedProfiles(settings);
+    if (entries.length === 0) return { kind: "ok", settings, stamp, credentialRevisions: {} };
+    const fingerprint = await activeFingerprint(stamp);
+    const ledgerRaw = await readOptional(join(directory, revisionsFile));
+    const ledger = ledgerRaw === undefined ? undefined : decode(ledgerRaw, revisionsLedger);
+    const revisions = ledger?.fingerprint === fingerprint ? ledger.revisions : {};
+    const credentialRevisions = Object.fromEntries(entries.map(([name]) => [name,
+      Object.hasOwn(revisions, name) ? revisions[name] : fingerprint]));
+    return { kind: "ok", settings, stamp, credentialRevisions };
   }
 
   async function finishCommit(record) {
     await mkdir(history, { recursive: true, mode: 0o700 });
-    await atomicWrite(history, revisionFile(record.revision), json(record.settings));
-    await atomicWrite(directory, active, json(record.settings));
+    const raw = json(record.settings);
+    await atomicWrite(history, revisionFile(record.revision), raw);
+    await atomicWrite(directory, active, raw);
+    if (record.revisions && Object.keys(record.revisions).length > 0) {
+      const stamp = snapshotStamp(record.revision, raw);
+      await atomicWrite(directory, revisionsFile, json({ fingerprint: await activeFingerprint(stamp), revisions: record.revisions }));
+    }
     await atomicWrite(directory, sequence, `${record.revision}\n`);
     await removeOptional(join(directory, committed));
     await syncDirectory(directory);
@@ -173,8 +201,9 @@ export function settingsStore(directory, warn = () => {}) {
     /**
      * @param {string} stamp
      * @param {unknown} proposed
+     * @param {string} [changedAlias] An explicit replacement is a new revision even if its fields are identical.
      */
-    async save(stamp, proposed) {
+    async save(stamp, proposed, changedAlias) {
       const parsed = settingsSchema.safeParse(proposed);
       if (!parsed.success) return "invalid";
       try {
@@ -184,7 +213,14 @@ export function settingsStore(directory, warn = () => {}) {
           const n = await readSequence(currentHistory);
           const current = await inspect(n);
           if (current.kind !== "ok" || current.stamp !== stamp) return "stale";
-          const record = journal.parse({ revision: n + 1, settings: parsed.data });
+          const revisions = Object.fromEntries(revisionedProfiles(parsed.data).map(([name, profile]) => {
+            const previous = current.credentialRevisions[name];
+            const keep = Object.hasOwn(current.credentialRevisions, name) && name !== changedAlias &&
+              JSON.stringify(current.settings.credentials[name]) === JSON.stringify(profile);
+            return [name, keep ? previous : randomUUID()];
+          }));
+          const record = journal.parse({ revision: n + 1, settings: parsed.data,
+            ...(Object.keys(revisions).length > 0 && { revisions }) });
           await migrateHistory(currentHistory);
           // Journal the complete active/history payload, then make the persisted
           // commit decision with one rename. Only recovery-enabled readers redo it.

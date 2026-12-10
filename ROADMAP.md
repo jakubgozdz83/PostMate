@@ -42,10 +42,10 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 
 [Phase 4 specification](spec/400_spec-design-phase-4-advanced-http-authentication.md)
 
-- [ ] Provider-neutral OAuth 2.0 Client Credentials for service access
-- [ ] OAuth 2.0 Authorization Code with PKCE for user access through the instance's local browser panel, without cross-instance sessions
-- [ ] Opt-in OAuth 2.0 Password Credentials (Direct Access Grant) for legacy providers
-- [ ] HTTP Digest Auth
+- [x] Provider-neutral OAuth 2.0 Client Credentials for service access
+- [x] OAuth 2.0 Authorization Code with PKCE for user access through the instance's local browser panel, without cross-instance sessions
+- [x] Opt-in OAuth 2.0 Password Credentials (Direct Access Grant) for legacy providers
+- [x] HTTP Digest Auth
 - [ ] AWS SigV4 (conditional follow-up when a specific AWS integration requires it)
 
 **Exit criterion:** Verify all three OAuth grants and Digest end to end without changing existing authentication behavior or exposing secrets to MCP. SigV4 does not block the next phase.
@@ -55,9 +55,12 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 
 [Phase 5 specification](spec/500_spec-design-phase-5-professional-settings-panel.md)
 
-- [ ] Organize endpoint and HTTP policy settings into accessible, responsive forms with clear validation and save feedback
-- [ ] Improve credential profile management and OAuth sign-in status using the Phase 4 field labels
+- [x] Organize endpoint and HTTP policy settings into accessible, responsive forms with clear validation and save feedback
+- [x] Improve credential profile management and OAuth sign-in status using the Phase 4 field labels
 - [ ] Verify browser usability, local security controls, and compatibility with existing settings and MCP clients
+- [ ] After panel acceptance, choose a clearer name for `get_settings_ui_url` (candidate: `get_settings_panel_url`). Agree on a compatibility plan for existing MCP clients and workflows before renaming. Keep `http_request` unchanged.
+
+**Progress:** Connection, HTTP Policies, and Credential Profiles have separate review and confirmation flows. The classic panel remains available. Browser accessibility and usability checks are still pending; the panel work does not rename any MCP tools.
 
 **Exit criterion:** Users can configure an endpoint, manage profiles, and update HTTP policies in the local browser. Saved changes apply without an MCP restart, and existing security boundaries remain in place.
 

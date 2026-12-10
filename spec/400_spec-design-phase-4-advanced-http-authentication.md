@@ -5,7 +5,7 @@ date_created: 2026-12-09
 
 # Phase 4: Advanced HTTP Authentication
 
-**Status:** TO-BE. This document specifies planned behavior, not features currently available through MCP.
+**Status:** Core phase implemented. OAuth 2.0 Client Credentials, Authorization Code with PKCE, opt-in legacy Password Credentials, and Digest Auth are available through `http_request`. AWS SigV4 remains a conditional follow-up.
 
 ## 1. Purpose and scope
 

@@ -11,6 +11,8 @@ date_created: 2026-12-01
 
 [202 — Local settings UI](202_spec-design-local-settings-ui.md) supersedes the startup settings and discovery behavior here. It retires `prototype_http_get`, rejects configured queries, reads live settings for each call, and applies the transport formula below to the fixed 16 MiB ceiling. The HTTP methods, body formats, and response handling still apply.
 
+[400 — Advanced HTTP Authentication](400_spec-design-phase-4-advanced-http-authentication.md#digest-auth) adds one exception to REQ-003: a Digest read may send one authenticated follow-up to a usable `401` challenge. Writes are never retried.
+
 ## 1. Purpose & scope
 
 This specification covers the entire **Build and inspect requests** item in Phase 2: `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, and `DELETE`, plus query parameters, non-secret custom request headers, request bodies, and structured responses. Reuse the prototype's HTTP behavior where applicable without changing `prototype_http_get` or its configuration. Credential loading and destination selection are out of scope.

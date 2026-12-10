@@ -1,13 +1,15 @@
 import { ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
 import type { Server, Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { digestRequests } from "./digest-requests.js";
 import { credentialRedaction, managedCredential } from "./http-authentication.js";
 import type { CredentialRedaction } from "./http-authentication.js";
 import { readHttp } from "./http-read.mjs";
 import { httpRequestSchema, parseHttpRequestArguments } from "./http-request-config.js";
 import { prepareHttpRequest } from "./http-request.mjs";
-import { defaultAllowedResponseHeaders, defaultSettings, protectedResponseHeaders } from "./local-settings.js";
+import { defaultAllowedResponseHeaders, defaultSettings, isOAuthProfile, protectedResponseHeaders } from "./local-settings.js";
 import { matchesHttpsOrigin, verifyTlsAtStartup } from "./node-runtime.mjs";
+import type { oauthSessions } from "./oauth-client.mjs";
 import { validRequestHeaders } from "./read-config.js";
 import type { ReadOptions } from "./read-config.js";
 import { manualSettings } from "./local-settings-panel.mjs";
@@ -21,7 +23,7 @@ const bodyHint = "Change httpBodyLimitBytes in the PostMate settings panel for n
 const timeoutHint = "Change timeoutMs in the PostMate settings panel for new calls, or pass timeoutMs for a single call (1 to 1800000 ms). The built-in default is 30000 ms.";
 const httpTool: Tool = {
   name: "http_request",
-  description: `Send one HTTP request to the saved API endpoint. Writes may change state. Do not include secrets in tool arguments. ${settingsInstructions}`,
+  description: `Send an HTTP request to the saved API endpoint. Writes may change state. Do not include secrets in tool arguments. ${settingsInstructions}`,
   annotations: { readOnlyHint: false },
   inputSchema: z.toJSONSchema(httpRequestSchema, { io: "input" }) as Tool["inputSchema"],
 };
@@ -38,10 +40,12 @@ const omissionMessages = {
   not_allowlisted: "Value omitted by the MCP server: this header is not on the configured allowlist.",
 };
 
-function publicHeaders(values: [string, string][], enabled: boolean, allowed: Set<string>, redaction?: CredentialRedaction) {
+const digestProtectedHeaders = new Set([...protectedResponseHeaders, "www-authenticate", "authentication-info"]);
+
+function publicHeaders(values: [string, string][], enabled: boolean, allowed: Set<string>, protectedNames: Set<string>, redaction?: CredentialRedaction) {
   const entries = [];
   for (const [name, value] of values) {
-    const reason = protectedResponseHeaders.has(name) ? "protected_header" : !enabled ? "values_disabled" :
+    const reason = protectedNames.has(name) ? "protected_header" : !enabled ? "values_disabled" :
       !allowed.has(name) ? "not_allowlisted" : null;
     if (reason) {
       entries.push([name, { omitted: true, reason, message: omissionMessages[reason] }] as const);
@@ -55,7 +59,8 @@ function publicHeaders(values: [string, string][], enabled: boolean, allowed: Se
 
 type HttpResult = Awaited<ReturnType<typeof readHttp>>;
 type PreflightFailure = "invalid_arguments" | "endpoint_not_configured" | "settings_unavailable" | "endpoint_not_allowed" |
-  "credential_not_found" | "credential_origin_mismatch" | "credential_header_conflict" | "credential_unusable";
+  "credential_not_found" | "credential_origin_mismatch" | "credential_header_conflict" | "credential_unusable" |
+  "authorization_required" | "token_acquisition_failed" | "digest_challenge_required";
 type Failure = NonNullable<HttpResult["failure"]> | PreflightFailure;
 type ResultOptions = Omit<ReadOptions, "headers">;
 
@@ -88,21 +93,24 @@ function toolError(failure: Failure, options: ResultOptions, causeCode?: string)
     credential_origin_mismatch: "The API endpoint must match the selected credential's trusted HTTPS origin.",
     credential_header_conflict: "A caller-supplied header conflicts with the selected credential. Remove the conflicting header.",
     credential_unusable: "The selected credential cannot be used for this request. Check the PostMate settings panel.",
+    authorization_required: "Sign in for the selected OAuth 2.0 credential in this MCP instance's PostMate settings panel.",
+    token_acquisition_failed: "PostMate could not obtain an OAuth 2.0 access token. Check the saved profile and token provider.",
+    digest_challenge_required: "No usable HTTP Digest challenge is cached for this request. Make a compatible authenticated read with this alias in this MCP instance first.",
   } satisfies Record<Failure, string>;
   return { kind: failure, message: messages[failure], ...(causeCode && { causeCode }) };
 }
 
 function toolResult(
   options: ResultOptions, allowedHeaders: Set<string>,
-  outcome: HttpResult | PreflightFailure = "invalid_arguments",
-  redaction?: CredentialRedaction,
+  outcome: HttpResult | PreflightFailure | "timeout" = "invalid_arguments",
+  redaction?: CredentialRedaction, protectedNames = protectedResponseHeaders,
 ) {
   const http = typeof outcome === "string" ? undefined : outcome;
   const failure = typeof outcome === "string" ? outcome : outcome.failure;
   const body = http?.body;
   const structuredContent = {
     code: http?.code ?? null,
-    headers: http?.headerValues ? publicHeaders(http.headerValues, options.returnResponseHeaderValues, allowedHeaders, redaction) : null,
+    headers: http?.headerValues ? publicHeaders(http.headerValues, options.returnResponseHeaderValues, allowedHeaders, protectedNames, redaction) : null,
     headerPolicy: {
       valuesEnabled: options.returnResponseHeaderValues,
       allowedNames: [...allowedHeaders].filter((name) => !redaction?.matches(name)),
@@ -122,7 +130,9 @@ export function registerHttpHandlers(
   store: ReturnType<typeof settingsStore>,
   panel: ReturnType<typeof createSettingsPanel>,
   allowDestination: ReturnType<typeof panelDestinationGuard>,
+  oauth: ReturnType<typeof oauthSessions>,
 ) {
+  const digest = digestRequests(store, allowDestination);
   server.setRequestHandler("tools/list", () => ({ tools: [httpTool, linkTool] }));
   // The SDK validates the MCP envelope; this handler returns structured argument failures.
   server.setRequestHandler("tools/call", async (request, ctx) => {
@@ -147,7 +157,9 @@ export function registerHttpHandlers(
     const httpDefaults = { timeoutMs, returnResponseHeaderValues, maxResponseBodyBytes: httpBodyLimitBytes };
     const allowedHeaders = new Set<string>(settings.allowedResponseHeaders);
     if (loaded.kind !== "ok") return toolResult(httpDefaults, allowedHeaders, "settings_unavailable");
-    const redaction = credentialRedaction(settings.credentials);
+    oauth.prune(loaded);
+    digest.prune(loaded.credentialRevisions);
+    let redaction = credentialRedaction(settings.credentials);
     const fail = (kind: PreflightFailure) => toolResult(httpDefaults, allowedHeaders, kind, redaction);
     if (endpoint === undefined) {
       return fail("endpoint_not_configured");
@@ -157,31 +169,49 @@ export function registerHttpHandlers(
     const outgoing = args && prepareHttpRequest(endpoint, args, httpBodyLimitBytes);
     if (!args || !outgoing) return fail("invalid_arguments");
 
-    let managed: ReturnType<typeof managedCredential> | undefined;
-    if (args.credentialAlias !== undefined) {
-      const alias = args.credentialAlias;
-      const profile = Object.hasOwn(settings.credentials, alias) ? settings.credentials[alias] : undefined;
-      if (!profile) return fail("credential_not_found");
-      const selected = managedCredential(profile);
-      if (!matchesHttpsOrigin(endpoint, profile.origin)) return fail("credential_origin_mismatch");
-      const name = selected.name.toLowerCase();
-      const containsHeader = (headers: Record<string, string> = {}) => Object.keys(headers).some((key) => key.toLowerCase() === name);
-      if (containsHeader(args.headers)) return fail("credential_header_conflict");
-      if (containsHeader(outgoing.headers) || !validRequestHeaders({ [selected.name]: selected.value })) {
-        return fail("credential_unusable");
-      }
-      managed = selected;
-    }
     const options = {
-      headers: managed ? { ...outgoing.headers, [managed.name]: managed.value } : outgoing.headers,
+      headers: outgoing.headers,
       timeoutMs: args.timeoutMs ?? httpDefaults.timeoutMs,
       maxResponseBodyBytes: args.maxResponseBodyBytes ?? httpDefaults.maxResponseBodyBytes,
       returnResponseHeaderValues: args.returnResponseHeaderValues ?? httpDefaults.returnResponseHeaderValues,
     };
+    let expiresAt: number | undefined;
+    let authorizedUntil: number | undefined;
+    if (args.credentialAlias !== undefined) {
+      const alias = args.credentialAlias;
+      const profile = Object.hasOwn(settings.credentials, alias) ? settings.credentials[alias] : undefined;
+      if (!profile) return fail("credential_not_found");
+      if (!matchesHttpsOrigin(endpoint, profile.origin)) return fail("credential_origin_mismatch");
+      const name = profile.mode === "apiKey" ? profile.headerName : "Authorization";
+      const containsHeader = (headers: Record<string, string> = {}) => Object.keys(headers).some((key) => key.toLowerCase() === name.toLowerCase());
+      if (containsHeader(args.headers)) return fail("credential_header_conflict");
+      if (containsHeader(outgoing.headers)) return fail("credential_unusable");
+      if (profile.mode === "digest") {
+        const result = await digest.request(alias, loaded.credentialRevisions[alias], profile, endpoint, options, signal, outgoing.wire,
+          (literals) => literals.length ? credentialRedaction(settings.credentials, literals) : redaction);
+        const { response } = result;
+        if (typeof response === "string") return fail(response);
+        if (response.failure === "endpoint_not_allowed" || response.failure === "digest_challenge_required") return fail(response.failure);
+        return toolResult(options, allowedHeaders, response, result.redaction, digestProtectedHeaders);
+      } else if (isOAuthProfile(profile)) {
+        const authorization = await oauth.acquire(alias, loaded.credentialRevisions[alias], profile, endpoint, options.timeoutMs, signal);
+        if (authorization === "timeout") return toolResult(options, allowedHeaders, "timeout", redaction);
+        if (typeof authorization === "string") return fail(authorization);
+        options.headers = { ...outgoing.headers, [name]: authorization.value };
+        expiresAt = authorization.deadline;
+        authorizedUntil = authorization.expiresAt;
+        redaction = credentialRedaction(settings.credentials, authorization.literals);
+      } else {
+        const { value } = managedCredential(profile);
+        if (!validRequestHeaders({ [name]: value })) return fail("credential_unusable");
+        options.headers = { ...outgoing.headers, [name]: value };
+      }
+    }
     const response = await readHttp(endpoint, options, signal, outgoing.wire, allowDestination, {
-      matchesCredential: redaction?.matches, verifyTls: verifyTlsAtStartup, requireHttps: managed !== undefined,
+      matchesCredential: redaction?.matches, verifyTls: expiresAt !== undefined || verifyTlsAtStartup,
+      requireHttps: args.credentialAlias !== undefined, expiresAt, authorizedUntil,
     });
-    if (response.failure === "endpoint_not_allowed") return fail(response.failure);
+    if (response.failure === "endpoint_not_allowed" || response.failure === "token_acquisition_failed") return fail(response.failure);
     return toolResult(options, allowedHeaders, response, redaction);
   });
 }

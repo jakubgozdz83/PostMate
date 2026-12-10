@@ -6,7 +6,8 @@ import { localData } from "./local-files.mjs";
 import { createSettingsPanel, runStandaloneSettings, standaloneSettingsRequested, warnSettings } from "./local-settings-panel.mjs";
 import { maxHttpBodyBytes } from "./local-settings.js";
 import { reportMcpError, reportStartupError } from "./node-runtime.mjs";
-import { panelDestinationGuard } from "./panel-registry.mjs";
+import { oauthSessions } from "./oauth-client.mjs";
+import { panelDestinationGuard, panelFormDestinationGuard } from "./panel-registry.mjs";
 import { registerHttpHandlers, settingsInstructions } from "./read-tool.js";
 import { serverConfigSchema } from "./schemas.js";
 import { settingsStore } from "./settings-store.mjs";
@@ -22,8 +23,9 @@ async function start() {
     const maxBufferSize = httpInputBufferSize(maxHttpBodyBytes);
     if (maxBufferSize === undefined) return reportStartupError("startup failed");
     const store = settingsStore(directory, warnSettings);
-    const panel = createSettingsPanel(directory, store);
     const allowDestination = panelDestinationGuard(directory);
+    const oauth = oauthSessions(store, allowDestination, panelFormDestinationGuard(directory));
+    const panel = createSettingsPanel(directory, store, undefined, oauth);
     const initial = await store.recover();
     if (initial.kind !== "ok") warnSettings("Settings could not be read or recovered.");
     const serverInfo = serverConfigSchema.parse({
@@ -34,7 +36,7 @@ async function start() {
     const transport = new StdioServerTransport(input.stream, undefined, { maxBufferSize });
     serveStdio(() => {
       const server = new McpServer(serverInfo, { capabilities: { tools: {} }, instructions: settingsInstructions });
-      registerHttpHandlers(server.server, store, panel, allowDestination);
+      registerHttpHandlers(server.server, store, panel, allowDestination, oauth);
       return server;
     }, {
       transport,
@@ -42,7 +44,7 @@ async function start() {
       onerror: reportMcpError,
     });
     const close = transport.onclose;
-    transport.onclose = () => { void panel.close(); input.close(); close?.(); };
+    transport.onclose = () => { oauth.close(); void panel.close(); input.close(); close?.(); };
     input.start();
     void panel.url();
   } catch {

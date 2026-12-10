@@ -4,8 +4,8 @@
   "description": "Local-first MCP server for API workflows.",
   "main": "dist/index.js",
   "scripts": {
-    "build": "tsc --project tsconfig.json",
-    "typecheck": "tsc --project tsconfig.json --noEmit",
+    "build": "tsc --project tsconfig.json && tsc --project panel/tsconfig.json && vite build",
+    "typecheck": "tsc --project tsconfig.json --noEmit && tsc --project panel/tsconfig.json",
     "start": "node dist/index.js",
     "test:smoke": "node --test test/build-and-run.test.mjs"
   },
@@ -28,6 +28,11 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "typescript": "5.9.3"
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "5.9.3",
+    "vite": "8.4.2"
   }
 }

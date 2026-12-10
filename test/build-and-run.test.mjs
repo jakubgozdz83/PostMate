@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer, get } from "node:http";
@@ -12,15 +13,18 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createSecureContext } from "node:tls";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import {
   credentialAliasInputSchema,
   credentialProfilesSchema,
 } from "../dist/schemas.js";
+import { coversDigestTarget, digestAuthorization, selectDigestChallenge } from "../dist/digest-auth.js";
 import { embeddedPanelLifecycle } from "../dist/embedded-panel-lifecycle.mjs";
 import { transportFailure } from "../dist/http-failure.mjs";
 import { acquireLocalLock } from "../dist/local-files.mjs";
 import { settingsSchema } from "../dist/local-settings.js";
+import { oauthSessions } from "../dist/oauth-client.mjs";
 import { readHttp } from "../dist/http-read.mjs";
 import { panelDestinationGuard, reservePanel } from "../dist/panel-registry.mjs";
 import { settingsStore } from "../dist/settings-store.mjs";
@@ -257,7 +261,7 @@ async function instrumentPanelStartup(build) {
 }
 
 const postForm = (url, route, fields, origin = new URL(url).origin) => fetch(new URL(route, url), {
-  method: "POST", body: new URLSearchParams(fields), headers: origin ? { Origin: origin } : {},
+  method: "POST", redirect: "manual", body: new URLSearchParams(fields), headers: origin ? { Origin: origin } : {},
 });
 const formTicket = async (response) => {
   assert.equal(response.status, 200);
@@ -553,6 +557,343 @@ async function manualPanel(build, nodeArgs = []) {
   return { url, closed };
 }
 
+test("the local panel serves browser-ready Connection, HTTP Policies and Credential Profiles alongside classic settings", limitTime, async (t) => {
+  const build = await isolatedBuild(t);
+  const { url } = await manualPanel(build);
+  const page = await fetch(url);
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("content-security-policy"), "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self'; connect-src 'self'");
+  const html = await page.text();
+  assert.match(html, /id="connection-root"/);
+  assert.match(html, /<script type="module" src="\/panel-assets\/connection\.js"><\/script>/);
+  assert.match(html, /href="\/panel-assets\/connection\.css"/);
+  const [script, style, classic, policies, profiles] = await Promise.all(["panel-assets/connection.js", "panel-assets/connection.css", "classic", "http-policies", "credential-profiles"]
+    .map((path) => fetch(new URL(path, url))));
+  assert.equal(script.status, 200);
+  assert.match(script.headers.get("content-type"), /^text\/javascript/);
+  const mountIds = [];
+  runInNewContext(await script.text(), { document: { getElementById(id) { mountIds.push(id); return null; } } }, { timeout: 1_000 });
+  assert.deepEqual(mountIds, ["connection-root"], "The bundle starts without Node globals");
+  assert.equal(style.status, 200);
+  assert.match(style.headers.get("content-type"), /^text\/css/);
+  assert.match(await style.text(), /\.pm-shell/);
+  for (const section of [policies, profiles]) {
+    assert.equal(section.status, 200);
+    assert.equal(section.headers.get("content-security-policy"), page.headers.get("content-security-policy"));
+    assert.match(await section.text(), /<script type="module" src="\/panel-assets\/connection\.js"><\/script>/);
+  }
+  assert.equal(classic.status, 200);
+  assert.doesNotMatch(classic.headers.get("content-security-policy"), /script-src/);
+  assert.match(await classic.clone().text(), /id="credential-profiles"/);
+  await formTicket(classic);
+});
+
+async function profilesState(panel) {
+  const response = await fetch(new URL("credential-profiles/state", panel));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  return response.json();
+}
+
+async function reviewProfile(panel, fields, ticket) {
+  const response = await postForm(panel, "credential-profiles/review", { ...fields, ticket: ticket ?? (await profilesState(panel)).ticket });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+const saveProfile = (panel, fields) => postForm(panel, "credential-profiles/save", fields);
+
+test("Credential Profiles reviews add, replace and remove with protected reveal and revision checks", limitTime, async (t) => {
+  const build = await isolatedBuild(t);
+  const tls = localhostCertificate();
+  const received = [];
+  const api = await fixture(t, (req, res) => { received.push(req.headers["x-fixture-key"] ?? req.headers.authorization); res.end("ok"); }, tls);
+  const env = await trustCertificate(build, tls.cert);
+  const client = await openServer(t, { ...build, env });
+  const panel = await panelUrl(client);
+  const { url: standalone } = await manualPanel(build);
+  await saveOrdinary(panel, { endpoint: api.url, timeoutMs: "10000" });
+  const before = await readFile(settingsPath(build), "utf8");
+  const history = await readdir(historyPath(build));
+  const state = await profilesState(panel);
+  assert.deepEqual(state.profiles, []);
+  const fields = { alias: "service", mode: "apiKey", origin: api.url, headerName: "X-Fixture-Key" };
+  const firstValue = "fixture-profile-first";
+  const nextValue = "fixture-profile-next";
+  const add = { ...fields, kind: "add", ticket: state.ticket };
+  const reviewPath = "credential-profiles/review";
+  assert.equal((await postForm(panel, reviewPath, add, null)).status, 403);
+  const invalid = await postForm(panel, reviewPath, { ...add, origin: `https://${firstValue}@example.test` });
+  assert.equal(invalid.status, 400);
+  const issue = await invalid.json();
+  assert.equal(issue.field, "origin");
+  assert.equal(issue.error.includes(firstValue), false);
+  assert.equal((await postForm(panel, reviewPath, { ...add, value: firstValue })).status, 400);
+  assert.equal((await saveProfile(panel, { ticket: state.ticket, value: firstValue })).status, 409);
+  const proposed = await reviewProfile(panel, add, state.ticket);
+  const other = await reviewProfile(standalone, { ...fields, kind: "add" });
+  assert.deepEqual(proposed.proposed, { mode: fields.mode, origin: fields.origin, headerName: fields.headerName });
+  assert.equal(proposed.previous, null);
+  assert.equal(await readFile(settingsPath(build), "utf8") === before, true);
+  assert.deepEqual(await readdir(historyPath(build)), history);
+  assert.equal((await saveProfile(standalone, { ticket: proposed.ticket, value: firstValue })).status, 409);
+  assert.equal((await postForm(panel, "credential-profiles/save", { ticket: proposed.ticket, value: firstValue }, new URL(standalone).origin)).status, 403);
+  const added = await saveProfile(panel, { ticket: proposed.ticket, value: firstValue });
+  assert.equal(added.status, 200);
+  assert.deepEqual(await added.json(), { cleanupWarning: false });
+  assert.equal((await saveProfile(standalone, { ticket: other.ticket, value: nextValue })).status, 409);
+  assert.equal((await saveProfile(panel, { ticket: proposed.ticket, value: nextValue })).status, 409);
+  const stored = await profilesState(standalone);
+  assert.deepEqual(stored.profiles, [{ alias: fields.alias, metadata: proposed.proposed, reveal: true }]);
+  assert.equal((await postForm(standalone, reviewPath, { ...add, ticket: stored.ticket })).status, 400);
+  assert.equal((await postForm(panel, "reveal", { alias: fields.alias }, null)).status, 403);
+  const reveal = await postForm(panel, "reveal", { alias: fields.alias });
+  assert.equal(reveal.status, 200);
+  assert.equal(reveal.headers.get("cache-control"), "no-store");
+  assert.equal((await reveal.text()).includes(firstValue), true);
+  for (const path of ["credential-profiles", "classic", "connection/state", "http-policies/state"]) {
+    assert.equal((await (await fetch(new URL(path, panel))).text()).includes(firstValue), false);
+  }
+
+  const legacy = await postForm(standalone, reviewPath, { kind: "add", alias: "legacy", ticket: stored.ticket,
+    mode: "oauthPasswordCredentials", grant: "password", origin: api.url, clientId: "legacy-fixture", tokenUrl: `${api.url}/token` });
+  assert.equal(legacy.status, 400);
+  assert.equal((await legacy.json()).field, "legacyOptIn");
+  const digest = { kind: "edit", alias: fields.alias, mode: "digest", origin: api.url, allowLegacyMd5: "true" };
+  const checked = await reviewProfile(standalone, digest, stored.ticket);
+  assert.deepEqual(checked.previous, proposed.proposed);
+  assert.deepEqual(checked.proposed, { mode: "digest", origin: api.url, allowLegacyMd5: true });
+  assert.equal(JSON.stringify(checked).includes(firstValue), false);
+  const afterAdd = await readdir(historyPath(build));
+  assert.equal((await saveProfile(standalone, { ticket: checked.ticket })).status, 400);
+  assert.deepEqual(await readdir(historyPath(build)), afterAdd);
+  assert.equal(api.requests.length, 0);
+  const call = { method: "GET", credentialAlias: fields.alias };
+  assert.equal(readResult(await client.call(call)).body, "ok");
+  assert.equal(received[0] === firstValue, true);
+  const edit = await reviewProfile(standalone, { kind: "edit", alias: fields.alias, mode: "bearer", origin: api.url }, stored.ticket);
+  assert.equal((await saveProfile(standalone, { ticket: edit.ticket, value: nextValue })).status, 200);
+  assert.equal(api.requests.length, 1);
+  const current = readResult(await client.call(call));
+  assert.equal(current.responseTimeoutPolicy.limitMs, 10_000);
+  assert.equal(received[1] === `Bearer ${nextValue}`, true);
+  const remove = await reviewProfile(panel, { kind: "remove", alias: fields.alias });
+  assert.equal(remove.previous.mode, "bearer");
+  assert.equal((await saveProfile(panel, { ticket: remove.ticket })).status, 200);
+  assert.deepEqual((await profilesState(standalone)).profiles, []);
+  assert.equal((await postForm(panel, "reveal", { alias: fields.alias })).status, 404);
+  assert.equal(api.requests.length, 2);
+  assert.equal(await client.finish(), "");
+});
+
+test("Connection reviews, confirms and clears endpoints without probing the API or replacing HTTP policies", limitTime, async (t) => {
+  const build = await isolatedBuild(t);
+  let requests = 0;
+  const api = await fixture(t, (req, res) => {
+    requests++;
+    res.setHeader("Content-Type", "text/plain");
+    res.end(req.url);
+  });
+  const [first, second] = await Promise.all([openServer(t, build), openServer(t, build)]);
+  const url = await panelUrl(first);
+  const { url: standalone } = await manualPanel(build);
+  await saveOrdinary(url, { timeoutMs: "10000", allowedResponseHeaders: "" });
+  const baseline = await readFile(settingsPath(build), "utf8");
+  const history = await readdir(historyPath(build));
+  const snapshot = async (panel) => {
+    const response = await fetch(new URL("connection/state", panel));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const state = await response.json();
+    assert.deepEqual(Object.keys(state).sort(), ["endpoint", "ticket"]);
+    return state;
+  };
+  const reviewEndpoint = async (panel, ticket, endpoint) => {
+    const response = await postForm(panel, "connection/review", { ticket, endpoint });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const draft = await snapshot(url);
+  const otherDraft = await snapshot(standalone);
+  assert.equal(draft.endpoint, null);
+  const endpoint = `${api.url}/configured`;
+  assert.equal((await postForm(url, "connection/review", { ticket: draft.ticket, endpoint }, null)).status, 403);
+  assert.equal((await postForm(url, "connection/review", { ticket: draft.ticket, endpoint: `${api.url}/?q=fixture` })).status, 400);
+  assert.equal((await postForm(url, "connection/review", { ticket: draft.ticket, endpoint: standalone })).status, 400);
+  assert.equal((await postForm(url, "connection/save", { ticket: draft.ticket })).status, 409);
+  const abandoned = await reviewEndpoint(url, draft.ticket, `${api.url}/abandoned`);
+  assert.equal(abandoned.proposed, `${api.url}/abandoned`);
+  const reviewed = await reviewEndpoint(url, draft.ticket, endpoint);
+  const staleReview = await reviewEndpoint(standalone, otherDraft.ticket, `${api.url}/stale`);
+  assert.equal(reviewed.previous, null);
+  assert.equal(reviewed.proposed, endpoint);
+  assert.equal(await readFile(settingsPath(build), "utf8"), baseline);
+  assert.deepEqual(await readdir(historyPath(build)), history);
+  assert.equal(requests, 0);
+  assert.equal((await postForm(standalone, "connection/save", { ticket: reviewed.ticket })).status, 409);
+  assert.equal((await postForm(url, "connection/save", { ticket: reviewed.ticket, endpoint: `${api.url}/unreviewed` })).status, 400);
+  assert.equal((await postForm(url, "connection/save", { ticket: reviewed.ticket }, new URL(standalone).origin)).status, 403);
+  const saved = await postForm(url, "connection/save", { ticket: reviewed.ticket });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(await saved.json(), { cleanupWarning: false });
+  const committedHistory = await readdir(historyPath(build));
+  assert.equal((await postForm(url, "connection/save", { ticket: reviewed.ticket })).status, 409);
+  assert.equal((await postForm(standalone, "connection/save", { ticket: staleReview.ticket })).status, 409);
+  assert.deepEqual(await readdir(historyPath(build)), committedHistory);
+  assert.equal((await snapshot(standalone)).endpoint, endpoint);
+  assert.equal(requests, 0);
+  for (const client of [first, second]) {
+    const result = readResult(await client.call());
+    assert.equal(result.body, "/configured");
+    assert.equal(result.responseTimeoutPolicy.limitMs, 10_000);
+    assert.deepEqual(result.headerPolicy.allowedNames, []);
+  }
+  const replacement = `${api.url}/replacement`;
+  const replaced = await reviewEndpoint(standalone, (await snapshot(standalone)).ticket, replacement);
+  assert.equal(replaced.previous, endpoint);
+  assert.equal(replaced.proposed, replacement);
+  assert.equal((await postForm(standalone, "connection/save", { ticket: replaced.ticket })).status, 200);
+  const clear = await reviewEndpoint(url, (await snapshot(url)).ticket, "");
+  assert.equal(clear.previous, replacement);
+  assert.equal(clear.proposed, null);
+  assert.equal((await postForm(url, "connection/save", { ticket: clear.ticket })).status, 200);
+  assert.equal((await snapshot(standalone)).endpoint, null);
+  for (const client of [first, second]) readResult(await client.call(), "endpoint_not_configured");
+  assert.equal(requests, 2);
+  assert.equal(await first.finish(), "");
+  assert.equal(await second.finish(), "");
+});
+
+test("HTTP Policies confirms only reviewed values, preserves the endpoint and supplies defaults to both MCP revisions", limitTime, async (t) => {
+  const build = await isolatedBuild(t);
+  const api = await fixture(t, (req, res) => {
+    res.setHeader("Content-Type", "text/plain");
+    res.end(req.url);
+  });
+  const endpoint = `${api.url}/fixed`;
+  const [first, second] = await Promise.all([openServer(t, build), openServer(t, build, legacyProtocolVersion)]);
+  const url = await panelUrl(first);
+  const { url: standalone } = await manualPanel(build);
+  await saveOrdinary(url, { endpoint });
+  const getState = async (panel, route = "http-policies/state") => {
+    const response = await fetch(new URL(route, panel));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return response.json();
+  };
+  const original = await getState(url);
+  const { ticket, defaults, limits, ...saved } = original;
+  assert.deepEqual(saved, { timeoutMs: 30_000, httpBodyLimitBytes: 10_485_760, returnResponseHeaderValues: true,
+    allowedResponseHeaders: ["content-type", "retry-after", "date"] });
+  assert.deepEqual(defaults, saved);
+  assert.deepEqual(limits, { timeoutMs: [1, 1_800_000], httpBodyLimitBytes: [1, 16_777_216] });
+  const proposed = { timeoutMs: 20_000, httpBodyLimitBytes: 128, returnResponseHeaderValues: false, allowedResponseHeaders: [] };
+  const form = { ...proposed, allowedResponseHeaders: "" };
+  const review = (panel, draftTicket, values = form) => postForm(panel, "http-policies/review", { ticket: draftTicket, ...values });
+  const confirm = (panel, formTicket) => postForm(panel, "http-policies/save", { ticket: formTicket });
+  const history = await readdir(historyPath(build));
+  for (const [field, value] of [["timeoutMs", 0], ["httpBodyLimitBytes", 16_777_217], ["allowedResponseHeaders", "invalid header"]]) {
+    const invalid = await review(url, ticket, { ...form, [field]: value });
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).field, field);
+  }
+  assert.equal((await review(url, ticket, { ...form, endpoint })).status, 400);
+  assert.equal((await confirm(url, ticket)).status, 409);
+  const pending = await review(url, ticket);
+  assert.equal(pending.status, 200);
+  const confirmed = await pending.json();
+  assert.deepEqual(confirmed.previous, saved);
+  assert.deepEqual(confirmed.proposed, proposed);
+  const concurrent = await review(standalone, (await getState(standalone)).ticket, { ...form, timeoutMs: 25_000 });
+  assert.equal(concurrent.status, 200);
+  const other = await concurrent.json();
+  assert.deepEqual(await readdir(historyPath(build)), history);
+  assert.deepEqual(api.requests, []);
+  assert.equal((await postForm(url, "connection/save", { ticket: confirmed.ticket })).status, 409);
+  assert.equal((await postForm(url, "http-policies/save", { ticket: confirmed.ticket }, new URL(standalone).origin)).status, 403);
+  const committed = await confirm(url, confirmed.ticket);
+  assert.equal(committed.status, 200);
+  assert.deepEqual(await committed.json(), { cleanupWarning: false });
+  assert.equal((await confirm(standalone, other.ticket)).status, 409);
+  const persisted = await getState(standalone);
+  assert.deepEqual(persisted.allowedResponseHeaders, []);
+  assert.equal((await getState(url, "connection/state")).endpoint, endpoint);
+  assert.deepEqual(api.requests, []);
+  for (const client of [first, second]) {
+    const result = readResult(await client.call());
+    assert.equal(result.body, "/fixed");
+    assert.equal(result.responseTimeoutPolicy.limitMs, 20_000);
+    assert.equal(result.bodyPolicy.limitBytes, 128);
+    assert.equal(result.headerPolicy.valuesEnabled, false);
+    assert.deepEqual(result.headerPolicy.allowedNames, []);
+    const override = readResult(await client.call({ timeoutMs: 5_000, maxResponseBodyBytes: 32, returnResponseHeaderValues: true }));
+    assert.equal(override.responseTimeoutPolicy.limitMs, 5_000);
+    assert.equal(override.bodyPolicy.limitBytes, 32);
+    assert.equal(override.headerPolicy.valuesEnabled, true);
+    assert.deepEqual(override.headerPolicy.allowedNames, []);
+  }
+  assert.equal(await first.finish(), "");
+  assert.equal(await second.finish(), "");
+});
+
+test("Connection distinguishes unavailable settings, unconfirmed saves and committed cleanup warnings", limitTime, async (t) => {
+  const build = await isolatedBuild(t);
+  const store = settingsStore(build.storage);
+  for (let revision = 1; revision <= 5; revision++) {
+    const { stamp } = await store.recover();
+    assert.equal(await store.save(stamp, { endpoint: `https://example.test/revision-${revision}` }), "saved");
+  }
+  const { url } = await manualPanel(build);
+  const state = () => fetch(new URL("connection/state", url));
+  const active = await readFile(settingsPath(build), "utf8");
+  const history = await readdir(historyPath(build));
+  const initial = await (await state()).json();
+  const endpoint = "https://example.test/reviewed";
+  const review = async (ticket) => {
+    const response = await postForm(url, "connection/review", { ticket, endpoint });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const reviewed = await review(initial.ticket);
+  const save = (ticket) => postForm(url, "connection/save", { ticket });
+
+  const prepared = join(build.storage, ".settings-prepared");
+  await mkdir(prepared);
+  const unconfirmed = await save(reviewed.ticket);
+  assert.equal(unconfirmed.status, 503);
+  assert.match((await unconfirmed.json()).error, /Could not confirm the save.*Reload saved settings/);
+  assert.equal(await readFile(settingsPath(build), "utf8"), active);
+  assert.deepEqual(await readdir(historyPath(build)), history);
+  await rename(prepared, join(build.storage, "prepared-blocker"));
+  assert.equal((await save(reviewed.ticket)).status, 409, "A failed confirmation must not be replayable");
+
+  const damaged = "not valid settings fixture";
+  await writeFile(settingsPath(build), damaged);
+  assert.equal((await fetch(url)).status, 503);
+  for (const section of ["connection", "http-policies", "credential-profiles"]) {
+    const unavailable = await fetch(new URL(`${section}/state`, url));
+    assert.equal(unavailable.status, 503);
+    const data = await unavailable.json();
+    assert.deepEqual(Object.keys(data), ["error"], "Unavailable settings must not look like saved defaults");
+    assert.match(data.error, /Settings are unavailable/);
+  }
+  assert.equal(await readFile(settingsPath(build), "utf8"), damaged, "Reading the panel must not start recovery");
+  assert.deepEqual(await readdir(historyPath(build)), history);
+  await writeFile(settingsPath(build), active);
+
+  const reloaded = await (await state()).json();
+  assert.equal(reloaded.endpoint, initial.endpoint);
+  const confirmed = await review(reloaded.ticket);
+  const oldest = historyPath(build, "1.json");
+  await rename(oldest, join(build.storage, "oldest-fixture.json"));
+  await mkdir(oldest); // A directory cannot be unlinked as an old revision file.
+  const committed = await save(confirmed.ticket);
+  assert.equal(committed.status, 200);
+  assert.deepEqual(await committed.json(), { cleanupWarning: true });
+  assert.equal((await (await state()).json()).endpoint, endpoint);
+  assert.equal(JSON.parse(await readFile(historyPath(build, "6.json"), "utf8")).endpoint, endpoint);
+});
+
 test("standalone panel protects confirmed credential changes and reveals only the selected credential", limitTime, async (t) => {
   const fixtureServer = await fixture(t, (_req, res) => res.end());
   const build = await isolatedBuild(t);
@@ -599,11 +940,13 @@ test("standalone panel protects confirmed credential changes and reveals only th
   assert.equal(await readFile(settingsPath(build), "utf8"), beforeReveal);
   assert.equal((await fetch(new URL("settings.json", url))).status, 404);
   assert.equal((await fetch(new URL("settings-history/1.json", url))).status, 404);
-  for (const changed of [{ origin: "https://new.example.test" }, { headerName: "X-New" }, { mode: "bearer" }]) {
-    const prior = await formTicket(await review(url, { ...metadata, ...changed }));
+  for (const changed of [{ ...metadata, origin: "https://new.example.test" }, { ...metadata, headerName: "X-New" },
+    { kind: "credential", alias: "sample", origin: metadata.origin, mode: "bearer" }]) {
+    const prior = await formTicket(await review(url, changed));
     assert.equal((await postForm(url, "save", { ticket: prior })).status, 400);
   }
-  const replacement = await formTicket(await review(url, { ...metadata, mode: "basic" }));
+  assert.equal((await review(url, { ...metadata, mode: "basic" })).status, 400);
+  const replacement = await formTicket(await review(url, { kind: "credential", alias: "sample", origin: metadata.origin, mode: "basic" }));
   assert.equal((await postForm(url, "save", { ticket: replacement, username: "test-user", value: "test-password" })).status, 200);
   const cleared = await formTicket(await review(url, { kind: "remove", alias: "sample" }));
   assert.equal((await postForm(url, "save", { ticket: cleared })).status, 200);
@@ -679,6 +1022,9 @@ test("panel reads and link lookups never recover settings; MCP recovers without 
   assert.equal(readResult(await first.call()).body, "fixture");
   await unlink(settingsPath(build));
   assert.equal((await fetch(url)).status, 503);
+  const connection = await fetch(new URL("connection/state", url));
+  assert.equal(connection.status, 503);
+  assert.deepEqual(Object.keys(await connection.json()), ["error"]);
   assert.equal(await panelUrl(first), url);
   await assert.rejects(readFile(settingsPath(build)), { code: "ENOENT" });
   assert.deepEqual(await readdir(historyPath(build)), ["1.json"]);
@@ -745,6 +1091,919 @@ test("standalone expiry closes only its own listener", limitTime, async (t) => {
   assert.equal((await fetch(url)).status, 200);
   assert.equal((await readdir(registryPath(build))).length, 1);
   assert.equal(await client.finish(), "");
+});
+
+const oauthProfile = (origin, tokenUrl, options = {}) => ({
+  mode: "oauthClientCredentials", origin, tokenUrl, clientId: "client: synthetic",
+  clientSecret: "secret +synthetic&value", scope: "read write", ...options,
+});
+const oauthCall = { credentialAlias: "service" };
+const fixtureAccess = "oAuth-demo-access";
+const tokenJson = (res, fields = {}) => {
+  res.setHeader("Content-Type", "application/json");
+  res.end(JSON.stringify({ token_type: "bEaReR", access_token: fixtureAccess, expires_in: 300, ...fields }));
+};
+
+const legacyPasswordProfile = (origin, tokenUrl) => ({
+  mode: "oauthPasswordCredentials", origin, tokenUrl, clientId: "fixture-client:password-grant", legacyOptIn: true,
+  username: "fixture-legacy-user", password: "fixture pass+&",
+});
+
+test("OAuth Password Credentials requires explicit per-profile consent and sends secrets only to the confirmed token URL", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const accesses = [];
+  const provider = await fixture(t, (req, res) => {
+    req.setEncoding("utf8");
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      accesses.push({ auth: req.headers.authorization, type: req.headers["content-type"], fields: Object.fromEntries(new URLSearchParams(body)) });
+      tokenJson(res, { refresh_token: "fixture-unused-refresh" });
+    });
+  }, tls);
+  const apiHeaders = [];
+  const api = await fixture(t, (req, res) => {
+    apiHeaders.push(req.headers);
+    res.setHeader("X-Fixture-Legacy-User", "omitted name");
+    res.setHeader("X-Public", "fixture pass+&");
+    res.end(`${req.headers.authorization} fixture-legacy-user fixture+pass%2B%26 fixture-unused-refresh`);
+  }, tls);
+  const build = await isolatedBuild(t);
+  const env = await trustCertificate(build, tls.cert);
+  const modern = await openServer(t, { ...build, env, settings: { endpoint: api.url, allowedResponseHeaders: ["x-public"] } });
+  const legacy = await openServer(t, { ...build, env }, legacyProtocolVersion);
+  const panel = await panelUrl(modern);
+  const ticket = await formTicket(await fetch(panel));
+  assert.match(await (await postForm(panel, "credential", { ticket, mode: "oauth" })).text(), /Grant Type.*Password Credentials/);
+  const options = await postForm(panel, "credential", { ticket, mode: "oauth", grant: "password" });
+  const optionsHtml = await options.text();
+  assert.match(optionsHtml, /name="legacyOptIn" value="true" required>/);
+  assert.match(optionsHtml, /RFC 9700/);
+  assert.doesNotMatch(optionsHtml, /Callback URL|Authorization URL|Use PKCE/);
+
+  const { username, password, legacyOptIn, ...profile } = legacyPasswordProfile(api.url, `${provider.url}/token?tenant=sample%2fteam`);
+  const savedProfile = { ...profile, username, password };
+  for (const optIn of [undefined, false, "true"]) {
+    assert.equal(settingsSchema.safeParse({ credentials: { service: { ...savedProfile, legacyOptIn: optIn } } }).success, false);
+  }
+  const metadata = { ...profile, kind: "credential", grant: "password", alias: "service", scope: "read" };
+  for (const input of [metadata, { ...metadata, legacyOptIn: "false" }]) {
+    const rejected = await review(panel, input);
+    assert.equal(rejected.status, 400);
+    assert.match(await rejected.text(), /Explicitly enable this legacy grant/);
+  }
+  const enabled = { ...metadata, legacyOptIn: String(legacyOptIn) };
+  for (const input of [{ tokenUrl: profile.tokenUrl.replace("https:", "http:") },
+    { tokenUrl: `${profile.tokenUrl}&%70assword=override` }, { username }, { callbackUrl: "http://127.0.0.1:1234/callback" }]) {
+    assert.equal((await review(panel, { ...enabled, ...input })).status, 400);
+  }
+  assertAbsentResponse(readResult(await modern.call(oauthCall), "credential_not_found"));
+  const confirm = await review(panel, enabled);
+  const confirmHtml = await confirm.clone().text();
+  for (const label of ["Access Token URL", "Username", "Password", "Client ID", "Client Secret", "Scope"]) assert.ok(confirmHtml.includes(label));
+  assert.match(confirmHtml, /tenant=sample%2fteam.*RFC 9700/);
+  assert.equal((await postForm(panel, "save", { ticket: await formTicket(confirm), username })).status, 400);
+  assert.equal((await postForm(panel, "save", { ticket: await formTicket(await review(panel, enabled)), username, password })).status, 200);
+  const page = await (await fetch(panel)).text();
+  assert.equal(page.includes(username) || page.includes(password), false);
+  assert.doesNotMatch(page, /Review sign in/);
+  const revealed = await (await postForm(panel, "reveal", { alias: "service" })).text();
+  assert.ok(revealed.includes(username) && revealed.includes("fixture pass+&amp;"));
+  assertAbsentResponse(readResult(await modern.call({ ...oauthCall, headers: { Authorization: "fixture-conflict" } }), "credential_header_conflict"));
+  await writeSettings(build, { ...JSON.parse(await readFile(settingsPath(build), "utf8")), endpoint: provider.url });
+  assertAbsentResponse(readResult(await modern.call(oauthCall), "credential_origin_mismatch"));
+  assert.equal(provider.connections(), 0);
+  assert.equal(api.connections(), 0);
+  await saveOrdinary(panel, { endpoint: api.url, allowedResponseHeaders: "x-public" });
+
+  for (const client of [modern, modern, legacy]) {
+    const call = readResult(await client.call(oauthCall));
+    assert.equal(call.body, "[REDACTED] [REDACTED] [REDACTED] [REDACTED]");
+    assert.deepEqual(call.headers["x-public"], "[REDACTED]");
+    assert.equal(Object.hasOwn(call.headers, "x-fixture-legacy-user"), false);
+  }
+  assert.deepEqual(provider.requests, Array(2).fill(["POST", "/token?tenant=sample%2fteam"]));
+  assert.deepEqual(accesses, Array(2).fill({ auth: undefined, type: "application/x-www-form-urlencoded",
+    fields: { grant_type: "password", username, password, scope: "read", client_id: profile.clientId } }));
+  assert.deepEqual(apiHeaders.map((headers) => headers.authorization), Array(3).fill(`Bearer ${fixtureAccess}`));
+  assert.equal((await readFile(settingsPath(build), "utf8")).includes(fixtureAccess), false);
+  for (const entry of await readdir(historyPath(build))) {
+    const contents = await readFile(historyPath(build, entry), "utf8");
+    assert.equal(contents.includes(fixtureAccess) || contents.includes("fixture-unused-refresh"), false);
+  }
+  assert.equal(await modern.finish(), "");
+  assert.equal(await legacy.finish(), "");
+});
+
+const digestAlias = { credentialAlias: "digest-api" };
+const digestUser = { username: "fixture-digest-user", password: "fixture-digest-password" };
+const digestRealm = "fixture, realm";
+const digestNonce = "fixture-digest-nonce";
+const digestChallenge = (algorithm, qop, extra = "") =>
+  `Digest realm="${digestRealm}", nonce="${digestNonce}", algorithm=${algorithm}, qop="${qop}"${extra}`;
+const digestFields = (header = "") => Object.fromEntries([...header.matchAll(/(\w+)=(?:"([^"]*)"|([^, ]+))/g)]
+  .map(([, name, quoted, token]) => [name, quoted ?? token]));
+
+function verifyDigest(method, uri, body, header, algorithm, qop) {
+  const fields = digestFields(header);
+  const hash = { MD5: "md5", "SHA-256": "sha256", "SHA-512-256": "sha512-256" }[algorithm.replace(/-sess$/, "")];
+  const h = (text) => createHash(hash).update(text).digest("hex");
+  const userSecret = h(`${digestUser.username}:${digestRealm}:${digestUser.password}`);
+  const a1 = algorithm.endsWith("-sess") ? h(`${userSecret}:${digestNonce}:${fields.cnonce}`) : userSecret;
+  const a2 = h(`${method}:${uri}${qop === "auth-int" ? `:${h(body)}` : ""}`);
+  return header.startsWith("Digest ") && fields.username === digestUser.username && fields.realm === digestRealm &&
+    fields.nonce === digestNonce && fields.uri === uri && fields.algorithm === algorithm && fields.qop === qop &&
+    /^[0-9a-f]{32}$/.test(fields.cnonce) && /^[0-9a-f]{8}$/.test(fields.nc) &&
+    fields.response === h(`${a1}:${digestNonce}:${fields.nc}:${fields.cnonce}:${qop}:${a2}`);
+}
+
+test("Digest accepts a fixed MD5 vector only with opt-in and rejects malformed or unscoped challenges", () => {
+  const origin = "https://api.example.test";
+  const uri = "/dir/index.html";
+  const header = 'Digest realm="testrealm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093"';
+  const authOnly = header.replace("auth,auth-int", "auth");
+  assert.equal(selectDigestChallenge([authOnly], origin, uri, false), undefined);
+  const challenge = selectDigestChallenge([authOnly], origin, uri, true);
+  const signed = digestAuthorization({ username: "Mufasa", password: "Circle Of Life" }, challenge,
+    { method: "GET", path: uri }, "0a4f113b", 1);
+  assert.equal(digestFields(signed.value).response, "6629fae49393a05397450978507c4ef1");
+
+  const select = (...values) => selectDigestChallenge(values, origin, uri, false);
+  const strong = digestChallenge("SHA-256", "auth");
+  for (const bad of [`${strong}, nonce="duplicate"`, `${strong}, opaque="unterminated`,
+    `${strong}, charset=unknown`, `${strong}, domain="https://other.example.test/dir"`,
+    digestChallenge("SHA-256", "unknown"), digestChallenge("unsupported", "auth")]) assert.equal(select(bad), undefined);
+  assert.equal(select(`${strong}, domain="/dir ${origin}/another"`).spaces.length, 2);
+  assert.equal(coversDigestTarget(select(`${strong}, domain="/dir"`).spaces, "/directory"), false);
+  assert.equal(coversDigestTarget(select(strong).spaces, `${uri}?other=1`), false);
+  const highest = select(`Basic realm="not, Digest", ${strong}`, digestChallenge("SHA-512-256-sess", "auth, auth-int"));
+  assert.equal(highest.algorithm, "SHA-512-256-sess");
+  assert.equal(highest.qop, "auth-int");
+});
+
+test("Digest signs one read follow-up for each algorithm class on both MCP revisions", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const observed = [];
+  const api = await fixture(t, (req, res) => {
+    const { searchParams } = new URL(req.url, "https://fixture.test");
+    const algorithm = searchParams.get("algorithm");
+    const qop = searchParams.get("qop");
+    const authorization = req.headers.authorization;
+    observed.push(Boolean(authorization));
+    if (searchParams.has("shared-budget")) {
+      const timer = setTimeout(() => {
+        if (!authorization) res.writeHead(401, { "WWW-Authenticate": digestChallenge(algorithm, qop) });
+        res.end("late response");
+      }, 950);
+      res.once("close", () => clearTimeout(timer));
+      return;
+    }
+    if (!authorization || searchParams.has("reject") || !verifyDigest(req.method, req.url, Buffer.alloc(0), authorization, algorithm, qop)) {
+      const digest = digestChallenge(algorithm, qop);
+      res.writeHead(401, { "WWW-Authenticate": [`Basic realm="not, Digest", ${digest}`, ...(algorithm.startsWith("SHA-512") ?
+        [digestChallenge("SHA-256", qop)] : [])] });
+      if (searchParams.has("stall") && !authorization) return res.flushHeaders();
+      return res.end("unauthorized");
+    }
+    res.end("verified");
+  }, tls);
+  const build = await isolatedBuild(t);
+  const env = await trustCertificate(build, tls.cert);
+  const profile = { mode: "digest", origin: api.url, ...digestUser };
+  const modern = await openServer(t, { ...build, env, settings: { endpoint: `${api.url}/items`,
+    allowedResponseHeaders: ["www-authenticate"], credentials: { "digest-api": profile, "legacy-md5": { ...profile, allowLegacyMd5: true } } } });
+  const legacy = await openServer(t, { ...build, env }, legacyProtocolVersion);
+  const args = (method, algorithm, qop, extra = []) => ({ ...digestAlias, method,
+    query: [["algorithm", algorithm], ["qop", qop], ["item", "a +/Ż"], ...extra] });
+  for (const [client, method, algorithm, qop] of [[modern, "GET", "SHA-256", "auth"],
+    [legacy, "HEAD", "SHA-256-sess", "auth"], [modern, "OPTIONS", "SHA-512-256", "auth-int"],
+    [legacy, "GET", "SHA-512-256-sess", "auth-int"], [modern, "GET", "MD5", "auth"], [legacy, "GET", "MD5-sess", "auth"]]) {
+    const before = observed.length;
+    const extra = method === "GET" && algorithm === "SHA-256" ? [["stall", ""]] : [];
+    const result = readResult(await client.call({ ...args(method, algorithm, qop, extra),
+      ...(algorithm.startsWith("MD5") && { credentialAlias: "legacy-md5" }) }));
+    assert.equal(result.code, 200);
+    assert.deepEqual(observed.slice(before), [false, true]);
+    assert.ok(api.requests[before + 1][1].includes("item=a+%2B%2F%C5%BB"));
+  }
+  const before = observed.length;
+  const disabled = readResult(await modern.call(args("GET", "MD5", "auth")));
+  assert.equal(disabled.code, 401);
+  assert.equal(disabled.headers["www-authenticate"].reason, "protected_header");
+  assert.equal(readResult(await legacy.call(args("GET", "SHA-256", "auth", [["reject", ""]]))).code, 401);
+  assert.deepEqual(observed.slice(before), [false, false, true]);
+  const timed = readResult(await modern.call({ ...args("GET", "SHA-256", "auth", [["shared-budget", ""]]), timeoutMs: 1_600 }), "timeout");
+  assertAbsentResponse(timed); // The first 401 was a probe, not the final API response.
+  assert.deepEqual(observed.slice(before + 3), [false, true]);
+  assert.equal(await modern.finish(), "");
+  assert.equal(await legacy.finish(), "");
+});
+
+test("Digest panel profiles gate writes on process-local, scoped challenges and never replay a 401", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const recorded = [];
+  let stale = false;
+  const api = await fixture(t, (req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const bytes = Buffer.concat(chunks);
+      const auth = req.headers.authorization;
+      const valid = !!auth && verifyDigest(req.method, req.url, bytes, auth, "SHA-256", "auth-int");
+      recorded.push({ valid, count: digestFields(auth).nc, bytes });
+      if (!valid || stale) {
+        const scope = ', domain="/items https://other.example.test/", opaque="fixture-digest-opaque"';
+        res.writeHead(401, { "WWW-Authenticate": digestChallenge("SHA-256", "auth-int", scope + (stale ? ", stale=true" : "")) });
+        return res.end("unauthorized");
+      }
+      res.setHeader("Authentication-Info", `rspauth="${digestFields(auth).response}"`);
+      res.setHeader("X-Public", digestFields(auth).response);
+      res.end(`${auth} ${digestUser.password}`);
+    });
+  }, tls);
+  const build = await isolatedBuild(t);
+  const env = await trustCertificate(build, tls.cert);
+  const endpoint = `${api.url}/items`;
+  const allowedResponseHeaders = "authentication-info, x-public, www-authenticate";
+  const modern = await openServer(t, { ...build, env, settings: { endpoint, allowedResponseHeaders: allowedResponseHeaders.split(", ") } });
+  const legacy = await openServer(t, { ...build, env }, legacyProtocolVersion);
+  const panel = await panelUrl(modern);
+  const labelPage = await postForm(panel, "credential", { ticket: await formTicket(await fetch(panel)), mode: "digest" });
+  assert.match(await labelPage.text(), /Digest Auth.*Allow legacy MD5 algorithms/s);
+  const metadata = { kind: "credential", mode: "digest", alias: digestAlias.credentialAlias, origin: api.url };
+  assert.equal((await review(panel, { ...metadata, allowLegacyMd5: "false" })).status, 400);
+  const saveProfile = async () => {
+    const confirm = await review(panel, metadata);
+    const html = await confirm.clone().text();
+    assert.match(html, /Username.*Password/s);
+    assert.doesNotMatch(html, /Client Secret|Access Token URL/);
+    assert.equal((await postForm(panel, "save", { ticket: await formTicket(confirm), username: digestUser.username, value: digestUser.password })).status, 200);
+  };
+  await saveProfile();
+  const posted = Buffer.from([0, 0xff, 0x26, 0x0a]);
+  const write = { ...digestAlias, method: "POST", query: [["name", "x /+z"]],
+    body: { type: "raw", encoding: "base64", data: posted.toString("base64") } };
+  const blocked = async (client) => assertAbsentResponse(readResult(await client.call(write), "digest_challenge_required"));
+  await blocked(modern);
+  assertAbsentResponse(readResult(await modern.call({ ...digestAlias, headers: { authorization: "fixture-conflict" } }), "credential_header_conflict"));
+  assert.equal(api.connections(), 0);
+  const learned = readResult(await modern.call(digestAlias));
+  assert.equal(learned.code, 200);
+  assert.equal(learned.body, "[REDACTED] [REDACTED]");
+  assert.equal(learned.headers["authentication-info"].reason, "protected_header");
+  assert.equal(learned.headers["x-public"], "[REDACTED]");
+  await blocked(legacy);
+  await saveOrdinary(panel, { endpoint: `${api.url}/items-outside`, allowedResponseHeaders });
+  await blocked(modern);
+  assert.deepEqual(api.requests, [["GET", "/items"], ["GET", "/items"]]);
+  await saveOrdinary(panel, { endpoint: `${endpoint}/child`, allowedResponseHeaders });
+  assert.equal(readResult(await modern.call(write)).code, 200);
+  assert.deepEqual(recorded[2], { valid: true, count: "00000002", bytes: posted });
+  assert.deepEqual(api.requests[2], ["POST", "/items/child?name=x+%2F%2Bz"]);
+  stale = true;
+  const rejected = readResult(await modern.call(write));
+  assert.equal(rejected.code, 401);
+  assert.equal(rejected.headers["www-authenticate"].reason, "protected_header");
+  assert.deepEqual(recorded[3], { valid: true, count: "00000003", bytes: posted });
+  await blocked(modern);
+  assert.equal(api.requests.length, 4);
+  stale = false;
+  assert.equal(readResult(await modern.call(digestAlias)).code, 200);
+  await saveProfile(); // Identical replacement is still a new profile revision.
+  await blocked(modern);
+  assert.equal(api.requests.length, 6);
+  for (const path of [settingsPath(build), ...Array.from({ length: 4 }, (_, i) => historyPath(build, `${i + 1}.json`))]) {
+    assert.doesNotMatch(await readFile(path, "utf8"), /fixture-digest-nonce|fixture-digest-opaque/);
+  }
+  assert.equal(await modern.finish(), "");
+  assert.equal(await legacy.finish(), "");
+});
+
+test("Digest verifies TLS despite the launch exception and does not follow redirects", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const other = await fixture(t, (_, res) => res.end("must not reach"), tls);
+  const api = await fixture(t, (_, res) => res.writeHead(302, { Location: other.url }).end(), tls);
+  const build = await isolatedBuild(t);
+  const settings = { endpoint: api.url, credentials: { "digest-api": { mode: "digest", origin: api.url, ...digestUser } } };
+  const exception = { NODE_TLS_REJECT_UNAUTHORIZED: "0" };
+  const untrusted = await openServer(t, { ...build, env: exception, settings });
+  assertAbsentResponse(readResult(await untrusted.call(digestAlias), "tls_certificate_untrusted"));
+  assert.equal(api.requests.length, 0);
+  const trusted = await openServer(t, { ...build, env: { ...exception, ...await trustCertificate(build, tls.cert) } });
+  assert.equal(readResult(await trusted.call(digestAlias)).code, 302);
+  assert.equal(other.connections(), 0);
+  await writeSettings(build, { ...settings, endpoint: api.url.replace("https:", "http:") });
+  assertAbsentResponse(readResult(await trusted.call(digestAlias), "credential_origin_mismatch"));
+  assert.equal(api.requests.length, 1);
+  assert.doesNotMatch(await untrusted.finish(), /fixture-digest-/);
+  assert.doesNotMatch(await trusted.finish(), /fixture-digest-/);
+});
+
+test("OAuth Password Credentials uses only the selected client authentication and never falls back or refreshes", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const exchanges = [];
+  const provider = await fixture(t, (req, res) => {
+    req.setEncoding("utf8");
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const fields = Object.fromEntries(new URLSearchParams(body));
+      exchanges.push({ auth: req.headers.authorization, fields });
+      if (req.url === "/redirect") {
+        res.writeHead(307, { Location: `${provider.url}/token` }).end("fixture-provider-private");
+        return;
+      }
+      tokenJson(res, { expires_in: undefined, refresh_token: "fixture-unused-refresh" });
+    });
+  }, tls);
+  const api = await fixture(t, (_req, res) => res.writeHead(401).end("fixture-resource-denial"), tls);
+  const build = await isolatedBuild(t);
+  const settings = { endpoint: api.url, credentials: { service: {
+    ...legacyPasswordProfile(api.url, `${provider.url}/token`), clientSecret: "fixture client+&",
+  } } };
+  const { username, password, clientId, clientSecret } = settings.credentials.service;
+  const rawGrant = { grant_type: "password", username, password };
+  const expectedBasic = `Basic ${Buffer.from("fixture-client%3Apassword-grant:fixture+client%2B%26").toString("base64")}`;
+  const untrusted = await openServer(t, { ...build, env: { NODE_TLS_REJECT_UNAUTHORIZED: "0" }, settings });
+  assertAbsentResponse(readResult(await untrusted.call(oauthCall), "token_acquisition_failed"));
+  assert.equal(provider.requests.length, 0);
+  assert.equal(api.connections(), 0);
+  const diagnostics = await untrusted.finish();
+  assert.equal([username, password, clientSecret].some((value) => diagnostics.includes(value)), false);
+
+  const client = await openServer(t, { ...build, env: { NODE_TLS_REJECT_UNAUTHORIZED: "0", ...await trustCertificate(build, tls.cert) } });
+  assert.equal(readResult(await client.call(oauthCall)).code, 401);
+  assert.deepEqual(exchanges, [{ auth: expectedBasic, fields: rawGrant }]);
+  assert.equal(api.requests.length, 1, "a resource 401 is final");
+  assert.equal(readResult(await client.call(oauthCall)).code, 401);
+  assert.deepEqual(exchanges[1], exchanges[0], "an undated access token is not reused or refreshed");
+
+  const service = { ...settings.credentials.service, clientAuth: "client_secret_post", tokenUrl: `${provider.url}/redirect` };
+  await writeSettings(build, { ...settings, credentials: { service } });
+  const failure = readResult(await client.call(oauthCall), "token_acquisition_failed");
+  assertAbsentResponse(failure);
+  assert.doesNotMatch(JSON.stringify(failure), /fixture-provider-private/);
+  assert.deepEqual(exchanges[2], { auth: undefined, fields: { ...rawGrant, client_id: clientId, client_secret: clientSecret } });
+  assert.deepEqual(provider.requests, [["POST", "/token"], ["POST", "/token"], ["POST", "/redirect"]]);
+  assert.equal(api.requests.length, 2);
+
+  const untrustedApi = await fixture(t, (_req, res) => res.end(), localhostCertificate());
+  await writeSettings(build, { endpoint: untrustedApi.url, credentials: { service: { ...settings.credentials.service, origin: untrustedApi.url } } });
+  assertAbsentResponse(readResult(await client.call(oauthCall), "tls_certificate_untrusted"));
+  assert.equal(untrustedApi.requests.length, 0);
+  assert.equal((await client.finish()).includes(clientSecret), false);
+});
+
+test("OAuth Client Credentials uses confirmed profiles, independently in both MCP revisions", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const tokenRequests = [];
+  const provider = await fixture(t, (req, res) => {
+    req.setEncoding("utf8");
+    let body = "";
+    req.on("data", (part) => { body += part; });
+    req.on("end", () => {
+      tokenRequests.push({ authorization: req.headers.authorization, type: req.headers["content-type"],
+        input: Object.fromEntries(new URLSearchParams(body)) });
+      tokenJson(res, { refresh_token: "unused-synthetic-refresh" });
+    });
+  }, tls);
+  const seen = [];
+  const api = await fixture(t, (req, res) => {
+    seen.push(req.headers.authorization);
+    res.setHeader(`X-${fixtureAccess}`, "reflected as an original field name");
+    res.setHeader("X-Public", req.headers.authorization ?? "none");
+    res.end(`${req.headers.authorization ?? "none"} unused-synthetic-refresh`);
+  }, tls);
+  const build = await isolatedBuild(t);
+  const env = await trustCertificate(build, tls.cert);
+  const modern = await openServer(t, { ...build, env, settings: { endpoint: api.url,
+    allowedResponseHeaders: ["x-public"] } });
+  const legacy = await openServer(t, { ...build, env }, legacyProtocolVersion);
+  const panel = await panelUrl(modern);
+  const ticket = await formTicket(await fetch(panel));
+  const grants = await postForm(panel, "credential", { ticket, mode: "oauth" });
+  assert.match(await grants.text(), /Grant Type.*Client Credentials.*Authorization Code/);
+  const options = await postForm(panel, "credential", { ticket, mode: "oauth", grant: "client_credentials" });
+  const html = await options.text();
+  assert.equal(options.status, 200);
+  assert.match(html, /OAuth 2.0 — Client Credentials/);
+  for (const label of ["Access Token URL", "Client ID", "Scope"]) assert.ok(html.includes(label));
+  assert.doesNotMatch(html, /Callback URL|Authorization URL|Username|API key only/);
+  assert.match(await (await postForm(panel, "credential", { ticket, mode: "none" })).text(), /no profile to save/);
+
+  const { clientSecret, ...profile } = oauthProfile(api.url, `${provider.url}/token?audience=a%2fb&vendor=2`);
+  const metadata = { ...profile, kind: "credential", alias: "service", grant: "client_credentials" };
+  for (const tokenUrl of [`${panel}token`, `${provider.url}/token#`, `${provider.url}/token?%67rant_type=other`,
+    provider.url.replace("https://", "https://a@"), "https://[::1", "https://example.test:badport/token"]) {
+    assert.equal((await review(panel, { ...metadata, tokenUrl })).status, 400);
+  }
+  assert.equal((await review(panel, { ...metadata, username: "not-a-client-credentials-field" })).status, 400);
+  const confirm = await review(panel, metadata);
+  assert.match(await confirm.clone().text(), /Client Secret/);
+  assert.match(await confirm.clone().text(), /audience=a%2fb&amp;vendor=2/);
+  const save = async (fields = metadata) => {
+    const ticket = await formTicket(await review(panel, fields));
+    assert.equal((await postForm(panel, "save", { ticket, value: clientSecret })).status, 200);
+  };
+  assert.equal((await postForm(panel, "save", { ticket: await formTicket(confirm), value: clientSecret })).status, 200);
+  await fetch(panel);
+  assert.equal(provider.connections(), 0);
+  readResult(await modern.call({ ...oauthCall, headers: { aUtHoRiZaTiOn: "not-allowed" } }), "credential_header_conflict");
+  readResult(await modern.call({ credentialAlias: "unknown" }), "credential_not_found");
+  assert.equal(provider.connections(), 0);
+  assert.equal(api.connections(), 0);
+
+  for (const client of [modern, modern, legacy, legacy]) {
+    const result = readResult(await client.call(oauthCall));
+    assert.equal(result.code, 200);
+    assert.equal(result.body, "[REDACTED] [REDACTED]");
+    assert.equal(result.headers["x-public"], "[REDACTED]");
+    assert.equal(Object.hasOwn(result.headers, `x-${fixtureAccess.toLowerCase()}`), false);
+  }
+  assert.deepEqual(provider.requests, Array(2).fill(["POST", "/token?audience=a%2fb&vendor=2"]));
+  const expectedBasic = `Basic ${Buffer.from("client%3A+synthetic:secret+%2Bsynthetic%26value").toString("base64")}`;
+  for (const received of tokenRequests) assert.deepEqual(received, { authorization: expectedBasic,
+    type: "application/x-www-form-urlencoded", input: { grant_type: "client_credentials", scope: "read write" } });
+  assert.deepEqual(seen, Array(4).fill(`Bearer ${fixtureAccess}`));
+
+  await saveOrdinary(panel, { endpoint: api.url, timeoutMs: "5000" });
+  readResult(await modern.call(oauthCall));
+  assert.equal(tokenRequests.length, 2, "an ordinary settings save does not replace the profile");
+  await save();
+  readResult(await modern.call(oauthCall));
+  assert.equal(tokenRequests.length, 3, "an explicit same-value replacement invalidates the alias");
+  await save({ ...metadata, clientAuth: "client_secret_post" });
+  readResult(await legacy.call(oauthCall));
+  assert.deepEqual(tokenRequests.at(-1), { authorization: undefined, type: "application/x-www-form-urlencoded",
+    input: { grant_type: "client_credentials", scope: "read write", client_id: profile.clientId, client_secret: clientSecret } });
+  await writeFile(settingsPath(build), "{");
+  readResult(await legacy.call(oauthCall));
+  assert.equal(tokenRequests.length, 5, "restoring a revision must not restore the token");
+  for (const file of [settingsPath(build), ...(await readdir(historyPath(build))).map((id) => historyPath(build, id))]) {
+    const persisted = await readFile(file, "utf8");
+    assert.equal(persisted.includes(fixtureAccess), false);
+    assert.equal(persisted.includes("unused-synthetic-refresh"), false);
+  }
+  assert.equal(await modern.finish(), "");
+  assert.match(await legacy.finish(), /^PostMate: Invalid settings were replaced with a saved revision\.$/);
+});
+
+test("OAuth Client Credentials validates bounded tokens, reacquires on expiry, and never follows redirects", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const trap = await fixture(t, (_req, res) => res.end(), tls);
+  let answer = (res) => tokenJson(res, { expires_in: undefined });
+  let apiStatus = 200;
+  const provider = await fixture(t, (_req, res) => answer(res), tls);
+  const api = await fixture(t, (_req, res) => {
+    res.writeHead(apiStatus, { Location: trap.url });
+    res.end();
+  }, tls);
+  const build = await isolatedBuild(t);
+  const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert), settings: { endpoint: api.url,
+    credentials: { service: oauthProfile(api.url, `${provider.url}/token`) } } });
+  for (const reply of [
+    (res) => tokenJson(res, { token_type: "Basic" }),
+    (res) => tokenJson(res, { expires_in: "30" }),
+    (res) => tokenJson(res, { expires_in: 0 }),
+    (res) => tokenJson(res, { access_token: "unsafe token" }),
+    (res) => tokenJson(res, { extra: "x".repeat(66_000) }),
+    (res) => {
+      res.setHeader("Content-Encoding", "gzip");
+      const token = gzipSync(JSON.stringify({ token_type: "Bearer", access_token: fixtureAccess }));
+      res.end(Buffer.concat([token, ...Array(3_300).fill(gzipSync(""))]));
+    },
+    (res) => { res.writeHead(307, { Location: trap.url, "X-Private": "provider-marker" }); res.end("provider-marker"); },
+    (res) => { res.writeHead(403, { "X-Private": "provider-marker" }); res.end("provider-marker"); },
+  ]) {
+    answer = reply;
+    const data = readResult(await client.call(oauthCall), "token_acquisition_failed");
+    assertAbsentResponse(data);
+    assert.equal(data.responseTimeMs, null);
+    assert.equal(JSON.stringify(data).includes("provider-marker"), false);
+  }
+  assert.equal(provider.requests.length, 8);
+  assert.equal(api.connections(), 0);
+  answer = (res) => tokenJson(res, { expires_in: undefined });
+  apiStatus = 401;
+  assert.equal(readResult(await client.call(oauthCall)).code, 401);
+  apiStatus = 307;
+  assert.equal(readResult(await client.call(oauthCall)).code, 307);
+  assert.equal(provider.requests.length, 10);
+  assert.equal(api.requests.length, 2);
+  assert.equal(trap.connections(), 0);
+  answer = (res) => tokenJson(res, { expires_in: 1 });
+  apiStatus = 200;
+  readResult(await client.call(oauthCall));
+  readResult(await client.call(oauthCall));
+  assert.equal(provider.requests.length, 11);
+  await sleep(1_010);
+  readResult(await client.call(oauthCall));
+  assert.equal(provider.requests.length, 12);
+  assert.equal(await client.finish(), "");
+});
+
+test("OAuth Client Credentials shares an exchange without sharing caller deadlines or cancellation", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  let pending = Promise.withResolvers();
+  const provider = await fixture(t, (_req, res) => pending.resolve(res), tls);
+  let answer = (res) => res.end("authorized");
+  const api = await fixture(t, (_req, res) => answer(res), tls);
+  const build = await isolatedBuild(t);
+  const settings = { endpoint: api.url, credentials: { service: oauthProfile(api.url, `${provider.url}/token`) } };
+  const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert), settings }, legacyProtocolVersion);
+  client.sendCall(710, { ...oauthCall, timeoutMs: 3_000 });
+  const first = await pending.promise;
+  const timedOut = readResult(await client.call({ ...oauthCall, timeoutMs: 300 }), "timeout");
+  assertAbsentResponse(timedOut);
+  assert.equal(provider.requests.length, 1);
+  assert.equal(first.destroyed, false);
+  tokenJson(first, { expires_in: undefined });
+  assert.equal(readResult(await client.receive(710)).body, "authorized");
+
+  pending = Promise.withResolvers();
+  client.sendCall(711, oauthCall);
+  const abandoned = await pending.promise;
+  const closed = once(abandoned, "close");
+  client.cancel(711);
+  await closed;
+  assert.equal(api.requests.length, 1);
+
+  pending = Promise.withResolvers();
+  answer = () => {};
+  client.sendCall(712, { ...oauthCall, timeoutMs: 750 });
+  const delayed = await pending.promise;
+  await sleep(300);
+  tokenJson(delayed, { expires_in: undefined });
+  const combined = readResult(await client.receive(712), "timeout");
+  assert.equal(combined.responseTimeoutPolicy.limitMs, 750);
+  assert.equal(api.requests.length, 2);
+  assert.ok(combined.responseTimeMs < 700, "the resource exchange does not get a fresh deadline");
+
+  pending = Promise.withResolvers();
+  client.sendCall(713, oauthCall);
+  const stale = await pending.promise;
+  const store = settingsStore(build.storage);
+  assert.equal(await store.save((await store.read()).stamp, { ...settings, credentials: {
+    service: { ...settings.credentials.service, clientSecret: "replacement-secret-demo" },
+  } }), "saved");
+  tokenJson(stale);
+  assertAbsentResponse(readResult(await client.receive(713), "credential_unusable"));
+  assert.equal(api.requests.length, 2);
+  assert.equal(await client.finish(), "");
+});
+
+test("OAuth Client Credentials rejects unapproved origins and always verifies both HTTPS legs", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const provider = await fixture(t, (_req, res) => tokenJson(res), tls);
+  const api = await fixture(t, (_req, res) => res.end(), localhostCertificate());
+  const build = await isolatedBuild(t);
+  const settings = { endpoint: api.url, credentials: { service: oauthProfile(api.url, `${provider.url}/token`) } };
+  const exception = { NODE_TLS_REJECT_UNAUTHORIZED: "0" };
+  const untrusted = await openServer(t, { ...build, env: exception, settings });
+  assertAbsentResponse(readResult(await untrusted.call(oauthCall), "token_acquisition_failed"));
+  assert.equal(provider.requests.length, 0);
+  assert.equal(api.connections(), 0);
+  assert.equal((await untrusted.finish()).includes(fixtureAccess), false);
+
+  const client = await openServer(t, { ...build, env: { ...exception, ...await trustCertificate(build, tls.cert) } });
+  await writeSettings(build, { ...settings, endpoint: api.url.replace("https:", "http:") });
+  assertAbsentResponse(readResult(await client.call(oauthCall), "credential_origin_mismatch"));
+  const panel = new URL(await panelUrl(client));
+  const panelHttps = panel.origin.replace("http:", "https:");
+  await writeSettings(build, { endpoint: panelHttps, credentials: { service: oauthProfile(panelHttps, `${provider.url}/token`) } });
+  assertAbsentResponse(readResult(await client.call(oauthCall), "endpoint_not_allowed"));
+  assert.equal(provider.requests.length, 0);
+
+  await writeSettings(build, settings);
+  assertAbsentResponse(readResult(await client.call(oauthCall), "tls_certificate_untrusted"));
+  assert.equal(provider.requests.length, 1);
+  assert.equal(api.requests.length, 0);
+  assert.equal((await client.finish()).includes(fixtureAccess), false);
+});
+
+test("OAuth Client Credentials does not send a write if the token expires during API TLS", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const context = createSecureContext(tls);
+  const handshake = Promise.withResolvers();
+  const provider = await fixture(t, (_req, res) => tokenJson(res, { expires_in: 1 }), tls);
+  const api = await fixture(t, (_req, res) => res.end(), {
+    ...tls, SNICallback: (_servername, resume) => handshake.resolve(() => resume(null, context)),
+  });
+  const build = await isolatedBuild(t);
+  const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert), settings: {
+    endpoint: api.url, credentials: { service: oauthProfile(api.url, `${provider.url}/token`) },
+  } });
+  client.sendCall(810, { ...oauthCall, method: "POST" });
+  const resume = await handshake.promise;
+  await sleep(1_010);
+  resume();
+  assertAbsentResponse(readResult(await client.receive(810), "token_acquisition_failed"));
+  assert.equal(provider.requests.length, 1);
+  assert.equal(api.requests.length, 0);
+  assert.equal(await client.finish(), "");
+});
+
+async function callbackAddress(t) {
+  const portHolder = createTcpServer();
+  portHolder.listen(0, "127.0.0.1");
+  await once(portHolder, "listening");
+  const release = () => new Promise((resolve) => portHolder.close(resolve));
+  t.after(release);
+  return { url: `http://127.0.0.1:${portHolder.address().port}/oauth/%63allback`, release };
+}
+
+const authorizationProfile = (origin, provider, callbackUrl) => ({
+  mode: "oauthAuthorizationCode", origin, tokenUrl: `${provider}/token?audience=api%2fread`,
+  authorizationUrl: `${provider}/authorize?tenant=example%2fteam`, callbackUrl,
+  clientId: "desktop-client", scope: "read write", stateContext: "local-context-only",
+});
+
+async function oauthAction(panel, kind = "sign-in") {
+  const ticket = await formTicket(await review(panel, { alias: "service", kind }));
+  return postForm(panel, "oauth", { ticket });
+}
+
+async function startAuthorization(panel) {
+  const response = await oauthAction(panel);
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  return new URL(response.headers.get("location"));
+}
+
+async function startProfileAuthorization(panel, profile) {
+  const preview = await reviewProfile(panel, { alias: "service", kind: "sign-in" });
+  assert.equal(preview.provider, new URL(profile.authorizationUrl).origin);
+  assert.equal(preview.callbackUrl, profile.callbackUrl);
+  assert.equal((await postForm(panel, "oauth", { ticket: preview.ticket }, null)).status, 403);
+  const handoff = await postForm(panel, "oauth", { ticket: preview.ticket });
+  assert.equal(handoff.status, 200);
+  assert.equal(handoff.headers.get("cache-control"), "no-store");
+  const link = /<a rel="noreferrer" href="([^"]+)">Continue to authorization provider<\/a>/.exec(await handoff.text());
+  assert.ok(link);
+  return new URL(link[1].replaceAll("&amp;", "&"));
+}
+
+function authorizationCallback(location, code, changes = {}) {
+  const callback = new URL(location.searchParams.get("redirect_uri"));
+  callback.search = new URLSearchParams({ state: location.searchParams.get("state"), code, ...changes });
+  return callback;
+}
+
+test("OAuth Authorization Code binds the exact callback, enforces PKCE, and isolates MCP sessions", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const tokenInputs = [];
+  const provider = await fixture(t, (req, res) => {
+    req.setEncoding("utf8");
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const input = Object.fromEntries(new URLSearchParams(body));
+      tokenInputs.push({ input, header: req.headers.authorization });
+      tokenJson(res, { expires_in: input.code === "once-demo" ? undefined : 300 });
+    });
+  }, tls);
+  const api = await fixture(t, (req, res) => {
+    res.setHeader(`X-${fixtureAccess}`, "reflected field name");
+    res.end([req.headers.authorization, tokenInputs.at(-1).input.code, tokenInputs.at(-1).input.code_verifier].join(" "));
+  }, tls);
+  const { url: callbackUrl, release } = await callbackAddress(t);
+  const build = await isolatedBuild(t);
+  const env = await trustCertificate(build, tls.cert);
+  const modern = await openServer(t, { ...build, env, settings: { endpoint: api.url } });
+  const legacy = await openServer(t, { ...build, env }, legacyProtocolVersion);
+  const { url: standalone } = await manualPanel(build);
+  const first = await panelUrl(modern);
+  const second = await panelUrl(legacy);
+  const formKey = await formTicket(await fetch(standalone));
+  const fields = await postForm(standalone, "credential", { ticket: formKey, mode: "oauth", grant: "authorization_code" });
+  const html = await fields.text();
+  assert.equal(fields.status, 200);
+  for (const label of ["Callback URL", "Authorization URL", "Access Token URL", "Client ID", "Scope", "State"]) assert.ok(html.includes(label));
+  assert.match(html, /checked disabled> Use PKCE/);
+  assert.match(html, /State is local context only/);
+  assert.doesNotMatch(html, /Username|name="usePkce"/);
+
+  const profile = authorizationProfile(api.url, provider.url, callbackUrl);
+  const metadata = { ...profile, alias: "service", kind: "credential", grant: "authorization_code" };
+  for (const invalid of [callbackUrl.replace("127.0.0.1", "localhost"), callbackUrl.replace(/:\d+\//, "/"),
+    callbackUrl.replace(/\/oauth\/.*/, ""), `${callbackUrl}?`, `${callbackUrl}#`, `https${callbackUrl.slice(4)}`]) {
+    assert.equal((await review(standalone, { ...metadata, callbackUrl: invalid })).status, 400);
+  }
+  assert.equal((await review(standalone, { ...metadata, authorizationUrl: `${provider.url}/authorize?%73tate=override` })).status, 400);
+  assert.equal((await review(standalone, { ...metadata, usePkce: "false" })).status, 400);
+  const confirm = await review(standalone, metadata);
+  assert.match(await confirm.clone().text(), /Client Secret/);
+  const proposed = await reviewProfile(standalone, { ...metadata, kind: "add" });
+  assert.equal(proposed.proposed.callbackUrl, callbackUrl);
+  assert.equal((await saveProfile(standalone, { ticket: proposed.ticket })).status, 200);
+  const standaloneState = await profilesState(standalone);
+  assert.equal(standaloneState.profiles[0].session, "standalone");
+  assert.equal(standaloneState.profiles[0].reveal, false);
+  assert.equal((await postForm(standalone, "credential-profiles/review", { alias: "service", kind: "sign-in", ticket: standaloneState.ticket })).status, 409);
+  const session = async (panel) => (await profilesState(panel)).profiles[0].session;
+  assert.equal(await session(first), "signed-out");
+  assert.equal((await review(standalone, { alias: "service", kind: "sign-in" })).status, 404);
+  assert.equal((await postForm(standalone, "oauth", {})).status, 404);
+  assert.equal((await review(standalone, { ...metadata, alias: "second-server", authorizationUrl: `${provider.url}/other` })).status, 400);
+  assertAbsentResponse(readResult(await modern.call(oauthCall), "authorization_required"));
+  const occupied = await oauthAction(first);
+  assert.equal(occupied.status, 409);
+  assert.equal(occupied.headers.has("location"), false);
+  assert.equal(provider.requests.length, 0);
+  await release();
+
+  const denied = await startProfileAuthorization(first, profile);
+  assert.equal(await session(first), "pending");
+  assert.equal(await session(second), "signed-out");
+  const deniedUrl = authorizationCallback(denied, "unused");
+  deniedUrl.searchParams.delete("code");
+  deniedUrl.searchParams.set("error", "access_denied");
+  deniedUrl.searchParams.set("error_description", "private-denial-marker");
+  const deniedPage = await fetch(deniedUrl);
+  assert.equal(deniedPage.status, 400);
+  assert.doesNotMatch(await deniedPage.text(), /private-denial-marker/);
+  assertAbsentResponse(readResult(await modern.call(oauthCall), "authorization_required"));
+  assert.equal(await session(first), "signed-out");
+  const canceled = await startProfileAuthorization(first, profile);
+  const pending = await profilesState(first);
+  assert.equal(pending.profiles[0].session, "pending");
+  assert.equal(JSON.stringify(pending).includes(canceled.searchParams.get("state")), false);
+  const cancellation = await reviewProfile(first, { alias: "service", kind: "cancel-sign-in" }, pending.ticket);
+  assert.equal((await saveProfile(first, { ticket: cancellation.ticket })).status, 200);
+  assert.equal(await session(first), "signed-out");
+  assert.notEqual((await fetch(authorizationCallback(canceled, "canceled-demo")).catch(() => undefined))?.status, 200);
+
+  const replaced = await startAuthorization(first);
+  const location = await startAuthorization(first);
+  const { searchParams } = location;
+  assert.equal(location.pathname, "/authorize");
+  assert.ok(location.href.includes("tenant=example%2fteam&"));
+  assert.equal(searchParams.get("response_type"), "code");
+  assert.equal(searchParams.get("redirect_uri"), callbackUrl);
+  assert.equal(searchParams.get("client_id"), profile.clientId);
+  assert.equal(searchParams.get("scope"), profile.scope);
+  assert.equal(searchParams.get("code_challenge_method"), "S256");
+  assert.match(searchParams.get("state"), /^[\w-]{43}$/);
+  for (const name of ["state", "code_challenge"]) assert.notEqual(searchParams.get(name), replaced.searchParams.get(name));
+  assert.notEqual(searchParams.get("state"), profile.stateContext);
+  assert.equal(searchParams.has("client_secret"), false);
+
+  const duplicate = authorizationCallback(location, "bad-duplicate");
+  duplicate.searchParams.append("state", searchParams.get("state"));
+  const wrongPath = authorizationCallback(location, "bad-path");
+  wrongPath.pathname = "/oauth/callback";
+  for (const wrong of [duplicate, wrongPath, authorizationCallback(location, "bad-code-and-error", { error: "access_denied" }),
+    authorizationCallback(replaced, "bad-old-state"), authorizationCallback(location, "bad-state", { state: "x" })]) {
+    const ignored = await fetch(wrong);
+    assert.equal(ignored.status, 400);
+    assert.equal(ignored.headers.get("cache-control"), "no-store");
+    assert.equal(ignored.headers.get("referrer-policy"), "no-referrer");
+    assert.doesNotMatch(await ignored.text(), /bad-/);
+  }
+  assert.equal(provider.requests.length, 0);
+  const callback = authorizationCallback(location, "once-demo");
+  const accepted = await fetch(callback);
+  assert.equal(accepted.status, 200);
+  assert.doesNotMatch(await accepted.text(), /once-demo/);
+  assert.equal(accepted.headers.get("referrer-policy"), "no-referrer");
+  const { input, header } = tokenInputs[0];
+  assert.deepEqual(provider.requests, [["POST", "/token?audience=api%2fread"]]);
+  assert.deepEqual(Object.keys(input).sort(), ["client_id", "code", "code_verifier", "grant_type", "redirect_uri"]);
+  assert.equal(input.grant_type, "authorization_code");
+  assert.equal(input.redirect_uri, callbackUrl);
+  assert.equal(input.code, "once-demo");
+  assert.equal(header, undefined);
+  assert.equal(createHash("sha256").update(input.code_verifier).digest("base64url"), searchParams.get("code_challenge"));
+  const replayed = await fetch(callback).catch(() => undefined);
+  assert.notEqual(replayed?.status, 200);
+  assertAbsentResponse(readResult(await legacy.call(oauthCall), "authorization_required"));
+  assert.equal(tokenInputs.length, 1);
+  const result = readResult(await modern.call(oauthCall));
+  assert.equal(result.body, "[REDACTED] [REDACTED] [REDACTED]");
+  assert.deepEqual(Object.keys(result.headers).filter((key) => key.includes(fixtureAccess.toLowerCase())), []);
+  assertAbsentResponse(readResult(await modern.call(oauthCall), "authorization_required"));
+
+  assert.equal((await fetch(authorizationCallback(await startProfileAuthorization(first, profile), "first-instance-demo"))).status, 200);
+  assert.equal((await fetch(authorizationCallback(await startProfileAuthorization(second, profile), "second-instance-demo"))).status, 200);
+  const signedIn = await profilesState(first);
+  assert.equal(signedIn.profiles[0].session, "signed-in");
+  assert.equal(JSON.stringify(signedIn).includes(fixtureAccess), false);
+  const localSignOut = await reviewProfile(first, { alias: "service", kind: "sign-out" }, signedIn.ticket);
+  const historyBeforeSignOut = await readdir(historyPath(build));
+  assert.equal((await saveProfile(first, { ticket: localSignOut.ticket })).status, 200);
+  assert.equal(await session(first), "signed-out");
+  assert.equal(await session(second), "signed-in");
+  assert.deepEqual(await readdir(historyPath(build)), historyBeforeSignOut);
+  assertAbsentResponse(readResult(await modern.call(oauthCall), "authorization_required"));
+  readResult(await legacy.call(oauthCall));
+  assert.equal(await modern.finish(), "");
+  const restarted = await openServer(t, { ...build, env });
+  assertAbsentResponse(readResult(await restarted.call(oauthCall), "authorization_required"));
+  readResult(await legacy.call(oauthCall));
+  assert.equal(tokenInputs.length, 3);
+  for (const file of [settingsPath(build), historyPath(build, "1.json")]) {
+    const persisted = await readFile(file, "utf8");
+    for (const secret of [fixtureAccess, input.code, input.code_verifier, searchParams.get("state")]) assert.equal(persisted.includes(secret), false);
+  }
+  assert.equal(await restarted.finish(), "");
+  assert.equal(await legacy.finish(), "");
+});
+
+test("OAuth Authorization Code confidential refresh rotates atomically and cannot undo sign-out or profile replacement", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const tokenInputs = [];
+  let pending = Promise.withResolvers();
+  const provider = await fixture(t, (req, res) => {
+    req.setEncoding("utf8");
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const input = Object.fromEntries(new URLSearchParams(body));
+      tokenInputs.push({ input, header: req.headers.authorization });
+      if (input.code === "normal-demo-code") tokenJson(res, { expires_in: undefined, refresh_token: "first-refresh-demo" });
+      else pending.resolve(res);
+    });
+  }, tls);
+  const api = await fixture(t, (req, res) => {
+    res.end(`${req.headers.authorization} ${tokenInputs.at(-1).input.refresh_token ?? "resource"}`);
+  }, tls);
+  const { url: callbackUrl, release } = await callbackAddress(t);
+  const build = await isolatedBuild(t);
+  const profile = { ...authorizationProfile(api.url, provider.url, callbackUrl), clientSecret: "synthetic code+secret" };
+  const settings = { endpoint: api.url, credentials: { service: profile } };
+  const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert), settings }, legacyProtocolVersion);
+  const panel = await panelUrl(client);
+  await release();
+  const initial = await startAuthorization(panel);
+  assert.equal((await fetch(authorizationCallback(initial, "normal-demo-code"))).status, 200);
+  const expectedBasic = `Basic ${Buffer.from("desktop-client:synthetic+code%2Bsecret").toString("base64")}`;
+  assert.equal(tokenInputs[0].header, expectedBasic);
+  assert.equal(tokenInputs[0].input.client_id, undefined);
+  assert.equal(tokenInputs[0].input.client_secret, undefined);
+  assert.equal(readResult(await client.call(oauthCall)).body, "[REDACTED] resource");
+
+  client.sendCall(911, { ...oauthCall, timeoutMs: 3_000 });
+  const firstRefresh = await pending.promise;
+  const timedOut = readResult(await client.call({ ...oauthCall, timeoutMs: 250 }), "timeout");
+  assertAbsentResponse(timedOut);
+  assert.equal(tokenInputs.length, 2);
+  assert.equal(firstRefresh.destroyed, false);
+  assert.deepEqual(tokenInputs[1], { input: { grant_type: "refresh_token", refresh_token: "first-refresh-demo" }, header: expectedBasic });
+  tokenJson(firstRefresh, { expires_in: undefined, refresh_token: "rotated-refresh-demo" });
+  assert.equal(readResult(await client.receive(911)).body, "[REDACTED] [REDACTED]");
+
+  pending = Promise.withResolvers();
+  client.sendCall(912, oauthCall);
+  const nextRefresh = await pending.promise;
+  assert.equal(tokenInputs[2].input.refresh_token, "rotated-refresh-demo");
+  tokenJson(nextRefresh, { expires_in: undefined });
+  assert.equal(readResult(await client.receive(912)).body, "[REDACTED] [REDACTED]");
+  for (const marker of [fixtureAccess, "first-refresh-demo", "rotated-refresh-demo", "normal-demo-code"]) {
+    assert.equal((await readFile(settingsPath(build), "utf8")).includes(marker), false);
+  }
+
+  pending = Promise.withResolvers();
+  client.sendCall(913, oauthCall);
+  const lateRefresh = await pending.promise;
+  const stopped = once(lateRefresh, "close");
+  assert.equal(tokenInputs[3].input.refresh_token, "rotated-refresh-demo");
+  assert.equal((await oauthAction(panel, "sign-out")).status, 200);
+  await stopped;
+  assertAbsentResponse(readResult(await client.receive(913), "credential_unusable"));
+  assertAbsentResponse(readResult(await client.call(oauthCall), "authorization_required"));
+
+  pending = Promise.withResolvers();
+  const completing = fetch(authorizationCallback(await startAuthorization(panel), "stale-demo-code"));
+  const lateCode = await pending.promise;
+  const store = settingsStore(build.storage);
+  assert.equal(await store.save((await store.read()).stamp, settings, "service"), "saved");
+  tokenJson(lateCode);
+  const stale = await completing;
+  assert.equal(stale.status, 400);
+  assert.doesNotMatch(await stale.text(), /stale-demo-code/);
+  assertAbsentResponse(readResult(await client.call(oauthCall), "authorization_required"));
+  assert.equal(api.requests.length, 3);
+  assert.equal(tokenInputs.length, 5);
+  assert.equal(await client.finish(), "");
+});
+
+test("OAuth Authorization Code discards expired browser attempts without touching the provider", limitTime, async (t) => {
+  const { url: callbackUrl, release } = await callbackAddress(t);
+  await release();
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => schedule(fn, ms === 300_000 ? 250 : ms, ...args));
+  const profile = authorizationProfile("https://api.example.test", "https://provider.example.test", callbackUrl);
+  const snapshot = { kind: "ok", settings: { endpoint: profile.origin, credentials: { service: profile } },
+    credentialRevisions: { service: "revision" } };
+  let requests = 0;
+  const oauth = oauthSessions({ read: async () => snapshot }, async () => { requests++; return false; }, async () => true);
+  t.after(() => oauth.close());
+  const location = new URL(await oauth.beginSignIn("service", "revision"));
+  assert.equal(oauth.status("service", "revision"), "pending");
+  await sleep(350);
+  assert.equal(oauth.status("service", "revision"), "signed-out");
+  await assert.rejects(fetch(authorizationCallback(location, "expired-demo-code")));
+  assert.equal(requests, 0);
 });
 
 test("panel publication failure does not disable the HTTP tool or advertise an unverified link", limitTime, async (t) => {

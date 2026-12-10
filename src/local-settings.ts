@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isValidHttpHeader, parseReadEndpoint } from "./node-runtime.mjs";
+import { isValidHttpHeader, loopbackCallbackTarget, parseReadEndpoint, urlQueryKeys } from "./node-runtime.mjs";
 import { timeoutMs } from "./read-config.js";
 
 export const defaultHttpBodyBytes = 10_485_760;
@@ -22,12 +22,70 @@ const secret = z.string().min(1).max(8_192).regex(/^[^\x00-\x1f\x7f]+$/u);
 const bearer = z.strictObject({ mode: z.literal("bearer"), origin });
 const basic = z.strictObject({ mode: z.literal("basic"), origin });
 const apiKey = z.strictObject({ mode: z.literal("apiKey"), origin, headerName });
-export const credentialMetadata = z.discriminatedUnion("mode", [bearer, basic, apiKey]);
+const digest = z.strictObject({ mode: z.literal("digest"), origin, allowLegacyMd5: z.boolean().default(false) });
+// Fixed provider query parameters are allowed, but must not compete with
+// protocol parameters on either side of a token exchange.
+const oauthParameters = new Set(["grant_type", "client_id", "client_secret", "client_assertion",
+  "client_assertion_type", "scope", "code", "code_verifier", "redirect_uri", "refresh_token",
+  "response_type", "response_mode", "state", "code_challenge", "code_challenge_method", "username", "password"]);
+const oauthUrl = z.string().max(8_192).regex(/^https:\/\/[^/?#@]+(?:[/?][^#]*)?$/iu)
+  .refine((raw) => !/[\\\s\u0000-\u001f\u007f]/u.test(raw))
+  .pipe(z.url({ protocol: /^https$/, normalize: true }))
+  .refine((url) => urlQueryKeys(url)?.every((key) => !oauthParameters.has(key.toLowerCase())) === true);
+const oauthFields = {
+  origin, tokenUrl: oauthUrl, clientId: secret,
+  scope: z.string().max(8_192).regex(/^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/).optional(),
+};
+const clientCredentials = z.strictObject({
+  mode: z.literal("oauthClientCredentials"), ...oauthFields,
+  clientAuth: z.enum(["client_secret_basic", "client_secret_post"]).default("client_secret_basic"),
+});
+const optionalClientAuth = z.enum(["none", "client_secret_basic", "client_secret_post"]).optional();
+const authorizationCode = z.strictObject({
+  mode: z.literal("oauthAuthorizationCode"), ...oauthFields, authorizationUrl: oauthUrl,
+  callbackUrl: z.string().max(2_048).refine((url) => loopbackCallbackTarget(url) !== undefined),
+  stateContext: secret.optional(), clientAuth: optionalClientAuth,
+});
+const passwordCredentials = z.strictObject({
+  mode: z.literal("oauthPasswordCredentials"), ...oauthFields, clientAuth: optionalClientAuth, legacyOptIn: z.literal(true),
+});
+const hasMatchingClientAuth = ({ clientAuth, clientSecret }: { clientAuth?: string | undefined; clientSecret?: string | undefined }) =>
+  clientAuth === undefined || (clientAuth === "none") === (clientSecret === undefined);
+
+export const credentialMetadata = z.discriminatedUnion("mode", [bearer, basic, apiKey, digest, clientCredentials, authorizationCode, passwordCredentials]);
 export const credential = z.discriminatedUnion("mode", [
   bearer.extend({ token: secret.regex(/^[A-Za-z0-9._~+/-]+=*$/) }),
   basic.extend({ username: secret.regex(/^[^:]+$/u), password: secret }),
   apiKey.extend({ key: secret.refine((key) => isValidHttpHeader("x-api-key", key)) }),
-]);
+  digest.extend({ username: secret.regex(/^[^:]+$/u), password: secret }),
+  clientCredentials.extend({ clientSecret: secret }),
+  authorizationCode.extend({ clientSecret: secret.optional() }).refine(hasMatchingClientAuth),
+  passwordCredentials.extend({ username: secret, password: secret, clientSecret: secret.optional() }).refine(hasMatchingClientAuth),
+]).transform((profile) => {
+  if (profile.mode !== "oauthAuthorizationCode" && profile.mode !== "oauthPasswordCredentials") return profile;
+  const { clientAuth, clientSecret, ...fields } = profile;
+  return { ...fields, clientAuth: clientAuth ?? (clientSecret ? "client_secret_basic" : "none"),
+    ...(clientSecret !== undefined && { clientSecret }) };
+});
+type CredentialProfile = z.infer<typeof credential>;
+export type OAuthProfile = Extract<CredentialProfile, { tokenUrl: string }>;
+export type DigestProfile = Extract<CredentialProfile, { mode: "digest" }>;
+
+export function isOAuthProfile(profile: CredentialProfile): profile is OAuthProfile {
+  return "tokenUrl" in profile;
+}
+
+export function distinctOAuthCallbacks(profiles: Iterable<z.infer<typeof credentialMetadata>>) {
+  const servers = new Map<string, string>();
+  for (const profile of profiles) {
+    if (profile.mode !== "oauthAuthorizationCode") continue;
+    const provider = JSON.stringify([profile.authorizationUrl, profile.tokenUrl]);
+    const existing = servers.get(profile.callbackUrl);
+    if (existing !== undefined && existing !== provider) return false;
+    servers.set(profile.callbackUrl, provider);
+  }
+  return true;
+}
 
 export const ordinarySettings = z.strictObject({
   endpoint: endpoint.optional(),
@@ -42,7 +100,7 @@ export const ordinarySettings = z.strictObject({
 
 export const settingsSchema = ordinarySettings.extend({
   credentials: z.record(alias, credential).default({})
-    .refine((profiles) => Object.keys(profiles).length <= 64),
+    .refine((profiles) => Object.keys(profiles).length <= 64 && distinctOAuthCallbacks(Object.values(profiles))),
 });
 export type Settings = z.infer<typeof settingsSchema>;
 export const defaultSettings = () => settingsSchema.parse({});

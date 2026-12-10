@@ -22,13 +22,14 @@ export function standaloneSettingsRequested() {
  * @param {string} directory
  * @param {ReturnType<typeof settingsStore>} store
  * @param {() => void} [onListening]
+ * @param {ReturnType<typeof import('./oauth-client.mjs').oauthSessions>} [oauth]
  */
-export function createSettingsPanel(directory, store, onListening) {
+export function createSettingsPanel(directory, store, onListening, oauth) {
   const destinationAllowed = panelFormDestinationGuard(directory);
   return embeddedPanelLifecycle((readyUrl) => {
     const instanceId = randomUUID();
     const state = { get url() { return readyUrl(); }, instanceId };
-    const handler = settingsPanelHandler({ state, store, destinationAllowed });
+    const handler = settingsPanelHandler({ state, store, destinationAllowed, oauth });
     const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000, connectionsCheckingInterval: 1_000 }, handler);
     server.on("checkContinue", (_req, res) => res.writeHead(417, { Connection: "close", "Cache-Control": "no-store" }).end());
     if (onListening) server.once("listening", onListening);

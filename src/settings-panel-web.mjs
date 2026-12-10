@@ -1,28 +1,91 @@
 import { randomUUID } from "node:crypto";
-import { alias, credential, credentialMetadata, ordinarySettings } from "./local-settings.js";
+import { readFile } from "node:fs/promises";
+import { alias, bodyBytes, credential, credentialMetadata, defaultSettings, distinctOAuthCallbacks, ordinarySettings } from "./local-settings.js";
 import { escapeHtml as escape } from "./node-runtime.mjs";
+import { timeoutMs } from "./read-config.js";
 
 const unavailable = "Settings are unavailable. Run the standalone panel at startup, make an MCP HTTP call to retry recovery, or check access to dist/local-data/.";
 const stale = "Settings changed or this form expired. Open the settings form and try again.";
+const staleEdit = "Settings changed or this edit expired. Reload saved settings before reviewing your change again.";
 const lifetime = 10 * 60_000;
 const maxBody = 256 * 1024;
+const endpointSettings = ordinarySettings.pick({ endpoint: true });
+const policySettings = ordinarySettings.omit({ endpoint: true });
+const policyFields = Object.keys(policySettings.shape);
+const policyValues = ({ timeoutMs, httpBodyLimitBytes, returnResponseHeaderValues, allowedResponseHeaders }) =>
+  ({ timeoutMs, httpBodyLimitBytes, returnResponseHeaderValues, allowedResponseHeaders });
+const policyInfo = {
+  defaults: policyValues(defaultSettings()),
+  limits: { timeoutMs: [timeoutMs.minValue, timeoutMs.maxValue], httpBodyLimitBytes: [bodyBytes.minValue, bodyBytes.maxValue] },
+};
+const numberField = (params, key) => /^[0-9]+$/.test(params.get(key) ?? "") ? Number(params.get(key)) : NaN;
+const namesField = (params) => {
+  const allowlist = params.get("allowedResponseHeaders")?.trim();
+  return allowlist ? allowlist.split(",") : [];
+};
+const connection = {
+  id: "connection", fields: ["endpoint"],
+  snapshot: ({ endpoint }) => ({ endpoint: endpoint ?? null }),
+  preview: ({ endpoint }) => endpoint,
+  parse(params) {
+    const parsed = endpointSettings.safeParse({ endpoint: params.get("endpoint") || undefined });
+    return parsed.success ? { data: parsed.data } : { field: "endpoint",
+      error: "Enter an absolute HTTP or HTTPS URL without login information, a query, or a fragment." };
+  },
+};
+const httpPolicies = {
+  id: "http-policies", fields: policyFields, snapshot: policyValues, info: policyInfo,
+  parse(params) {
+    const visible = params.get("returnResponseHeaderValues");
+    const parsed = policySettings.safeParse({
+      timeoutMs: numberField(params, "timeoutMs"), httpBodyLimitBytes: numberField(params, "httpBodyLimitBytes"),
+      returnResponseHeaderValues: visible === "true" ? true : visible === "false" ? false : null,
+      allowedResponseHeaders: namesField(params),
+    });
+    if (parsed.success) return { data: parsed.data };
+    const field = parsed.error.issues[0]?.path[0];
+    switch (field) {
+      case "timeoutMs":
+      case "httpBodyLimitBytes": {
+        const [min, max] = policyInfo.limits[field];
+        return { field, error: `Enter a whole number from ${min.toLocaleString("en-US")} to ${max.toLocaleString("en-US")}.` };
+      }
+      case "returnResponseHeaderValues": return { field, error: "Choose whether to show allowed response header values." };
+      default: return { field: "allowedResponseHeaders", error: "Enter up to 256 valid HTTP header names separated by commas, or leave the list blank." };
+    }
+  },
+};
+const sectionRoutes = new Map([connection, httpPolicies].flatMap((section) =>
+  ["state", "review", "save"].map((action) => [`/${section.id}/${action}`, { section, action }])));
+const connectionAssets = new Map([
+  ["/panel-assets/connection.js", [new URL("./panel-connection.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/panel-assets/connection.css", [new URL("./panel-connection.css", import.meta.url), "text/css; charset=utf-8"]],
+]);
+const disallowedEndpoint = "The API endpoint cannot be the PostMate settings panel. Set a different API endpoint.";
 const hidden = (name, value) => `<input type="hidden" name="${name}" value="${escape(value)}">`;
 const field = (label, name, initial = "", type = "text") =>
   `<p><label>${label} <input name="${name}" type="${type}" value="${escape(initial)}"></label></p>`;
 
-function reply(res, status, body, type = "text/html; charset=utf-8") {
+function reply(res, status, body, type = "text/html; charset=utf-8", interactive = false) {
   res.writeHead(status, {
     "Content-Type": type, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
-    "Content-Security-Policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    "Content-Security-Policy": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" +
+      (interactive ? "; script-src 'self'; style-src 'self'; connect-src 'self'" : ""),
   });
   res.end(body);
 }
 
-function page(res, status, body) {
-  reply(res, status, `<!doctype html><html lang="en"><meta charset="utf-8"><title>PostMate settings</title>` +
-    `<main><h1>PostMate settings</h1>${body}<p><a href="/">Open settings</a></p></main></html>`);
+function page(res, status, body, interactive = false) {
+  const assets = interactive ? '<link rel="stylesheet" href="/panel-assets/connection.css">' +
+    '<script type="module" src="/panel-assets/connection.js"></script>' : "";
+  reply(res, status, '<!doctype html><html lang="en"><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1"><title>PostMate settings</title>' + assets +
+    `<main${interactive ? ' id="connection-root"' : ""}><h1>PostMate settings</h1>${body}` +
+    '<p><a href="/">Open settings</a></p></main></html>', undefined, interactive);
 }
+
+const json = (res, status, body) => reply(res, status, JSON.stringify(body), "application/json; charset=utf-8");
 
 function form(action, body, label) {
   return `<form method="post" action="/${action}">${body}<button>${label}</button></form>`;
@@ -34,11 +97,133 @@ function safeSummary(settings) {
     allowedResponseHeaders: settings.allowedResponseHeaders }, null, 2);
 }
 
-function profileSummary(profile) {
-  return `${profile.mode} at ${profile.origin}${profile.mode === "apiKey" ? `, header ${profile.headerName}` : ""}`;
+const modeLabels = new Map([["none", "No Auth"], ["bearer", "Bearer Token"], ["basic", "Basic Auth"],
+  ["apiKey", "Header API key"], ["oauth", "OAuth 2.0"], ["digest", "Digest Auth"]]);
+const grants = new Map([["client_credentials", { mode: "oauthClientCredentials", label: "Client Credentials" }],
+  ["authorization_code", { mode: "oauthAuthorizationCode", label: "Authorization Code" }],
+  ["password", { mode: "oauthPasswordCredentials", label: "Password Credentials" }]]);
+const grantByMode = new Map([...grants].map(([grant, { mode }]) => [mode, grant]));
+const legacyWarning = "<p><strong>Legacy compatibility only.</strong> This grant sends your username and password directly to the token endpoint. " +
+  "OAuth security guidance (RFC 9700) says this grant must not be used. Choose Authorization Code with PKCE for new integrations.</p>";
+const oauthActions = new Map([["sign-in", ["Review sign in", "Confirm and sign in"]],
+  ["cancel-sign-in", ["Review cancellation", "Cancel sign-in attempt"]], ["sign-out", ["Review sign out", "Confirm and sign out"]]]);
+const profilePath = "/credential-profiles";
+const profileRoutes = new Map(["state", "review", "save"].map((action) => [`${profilePath}/${action}`, action]));
+
+function publicMetadata(profile) {
+  const common = { mode: profile.mode, origin: profile.origin };
+  if (profile.mode === "apiKey") return { ...common, headerName: profile.headerName };
+  if (profile.mode === "digest") return { ...common, allowLegacyMd5: profile.allowLegacyMd5 };
+  if (!grantByMode.has(profile.mode)) return common;
+  const oauth = { ...common, tokenUrl: profile.tokenUrl, clientId: profile.clientId, scope: profile.scope, clientAuth: profile.clientAuth };
+  if (profile.mode === "oauthAuthorizationCode") {
+    return { ...oauth, authorizationUrl: profile.authorizationUrl, callbackUrl: profile.callbackUrl, stateContext: profile.stateContext };
+  }
+  return profile.mode === "oauthPasswordCredentials" ? { ...oauth, legacyOptIn: true } : oauth;
 }
 
-function renderSettings(res, settings, ticket) {
+function parseProfileMetadata(params, settings, name) {
+  const { ticket: _ticket, kind: _kind, alias: _alias, grant, ...input } = Object.fromEntries(params);
+  const { mode } = input;
+  if (grantByMode.has(mode)) {
+    if (grant !== grantByMode.get(mode)) return { error: "Select the OAuth 2.0 grant for this profile.", field: "grant" };
+    if (input.scope === "") delete input.scope;
+    if (mode !== "oauthClientCredentials" && input.clientAuth === "") delete input.clientAuth;
+  } else if (grant !== undefined) return { error: "Invalid credential metadata." };
+  if (mode === "oauthAuthorizationCode" && input.stateContext === "") delete input.stateContext;
+  if (mode === "oauthPasswordCredentials") {
+    if (input.legacyOptIn !== "true") return { error: "Explicitly enable this legacy grant before saving the profile.", field: "legacyOptIn" };
+    input.legacyOptIn = true;
+  }
+  if (mode === "digest") {
+    if (input.allowLegacyMd5 !== undefined && input.allowLegacyMd5 !== "true") return { error: "Invalid legacy MD5 opt-in.", field: "allowLegacyMd5" };
+    input.allowLegacyMd5 = input.allowLegacyMd5 === "true";
+  }
+  const parsed = credentialMetadata.safeParse(input);
+  if (!parsed.success) {
+    const candidate = parsed.error.issues[0]?.path[0];
+    const hints = { origin: "Enter an HTTPS origin without login information, a path, a query or a fragment.",
+      authorizationUrl: "Enter the provider's HTTPS authorization URL without login information or reserved OAuth parameters.",
+      tokenUrl: "Enter the provider's HTTPS token URL without login information or reserved OAuth parameters.",
+      callbackUrl: "Enter the registered HTTP loopback callback URL with an explicit port and path.",
+      clientId: "Enter the client ID registered with the provider.", headerName: "Enter a valid API key header name.",
+      scope: "Enter space-separated OAuth scopes or leave Scope blank.", stateContext: "Enter optional local context without control characters.",
+      clientAuth: "Choose an available token endpoint client authentication method.", mode: "Choose an available authentication mode." };
+    return Object.hasOwn(hints, candidate) ? { error: hints[candidate], field: candidate } :
+      { error: "Invalid credential metadata. Check the HTTPS origin and authentication fields." };
+  }
+  if (!distinctOAuthCallbacks([...Object.entries(settings.credentials).filter(([key]) => key !== name).map(([, profile]) => profile), parsed.data])) {
+    return { error: "Distinct authorization servers must use distinct callback URLs.", field: "callbackUrl" };
+  }
+  return { data: parsed.data };
+}
+
+function parseProfileValue(params, metadata) {
+  const value = params.get("value");
+  const legacy = metadata.mode === "oauthPasswordCredentials";
+  const userPassword = metadata.mode === "basic" || metadata.mode === "digest";
+  const userFields = legacy ? ["username", "password"] : userPassword ? ["username"] : [];
+  if ([...params.keys()].some((key) => !["ticket", "value", ...userFields].includes(key))) return { error: "Invalid credential fields." };
+  const profile = credential.safeParse({ ...metadata, ...(legacy
+    ? { username: params.get("username"), password: params.get("password"), ...(value ? { clientSecret: value } : {}) }
+    : userPassword ? { username: params.get("username"), password: value } : metadata.mode === "bearer" ? { token: value }
+      : metadata.mode === "oauthClientCredentials" ? { clientSecret: value }
+        : metadata.mode === "oauthAuthorizationCode" ? (value ? { clientSecret: value } : {}) : { key: value }) });
+  return profile.success ? { data: profile.data } : { error: "Missing or invalid credential. Review the change and submit a new value." };
+}
+
+function availableSessionActions(status) {
+  return status === "pending" ? ["cancel-sign-in"] : status === "signed-in" ? ["sign-in", "sign-out"] : ["sign-in"];
+}
+
+function profileSummary(profile) {
+  const grant = grants.get(grantByMode.get(profile.mode));
+  const mode = grant ? `OAuth 2.0 — ${grant.label}` : modeLabels.get(profile.mode);
+  return `${mode} at ${profile.origin}${profile.mode === "apiKey" ? `, header ${profile.headerName}` : ""}`;
+}
+
+function credentialForm(res, mode, ticket, selectedGrant) {
+  if (mode === "none") return page(res, 200, "<p>No Auth applies when a call does not include a credential alias. There is no profile to save.</p>");
+  if (!modeLabels.has(mode)) return page(res, 400, "Invalid authentication mode.");
+  if (mode === "oauth" && selectedGrant === null) return page(res, 200, "<h2>OAuth 2.0</h2>" + form("credential",
+    hidden("ticket", ticket) + hidden("mode", mode) + '<p><label>Grant Type <select name="grant">' +
+    [...grants].map(([id, { label }]) => `<option value="${id}">${label}</option>`).join("") + "</select></label></p>", "Configure grant"));
+  const grant = grants.get(selectedGrant);
+  if ((mode === "oauth" && !grant) || (mode !== "oauth" && selectedGrant !== null)) return page(res, 400, "Invalid OAuth 2.0 grant.");
+  const code = selectedGrant === "authorization_code";
+  const common = field("Access Token URL", "tokenUrl", "", "url") + field("Client ID", "clientId") + field("Scope", "scope");
+  const codeOnly = field("Callback URL", "callbackUrl", "", "url") + field("Authorization URL", "authorizationUrl", "", "url");
+  const pkce = '<p><label><input type="checkbox" checked disabled> Use PKCE</label> (S256)</p>';
+  const legacyOptIn = selectedGrant === "password" ? legacyWarning +
+    '<p><label><input type="checkbox" name="legacyOptIn" value="true" required> Enable this legacy grant for this profile</label></p>' : "";
+  const fields = grant ? (code ? codeOnly : "") + common + (code ? field("State", "stateContext") +
+    "<p>State is local context only. PostMate generates a new protocol state for every sign-in.</p>" + pkce : "") + legacyOptIn +
+    '<p><label>Token endpoint client authentication <select name="clientAuth">' +
+    (selectedGrant !== "client_credentials" ? '<option value="">Automatic (public without a Client Secret)</option><option>none</option>' : "") +
+    "<option>client_secret_basic</option><option>client_secret_post</option></select></label></p>" +
+    "<p>Use the exact HTTPS provider URLs. Do not put secrets in their URLs.</p>"
+    : mode === "digest" ? '<p><label><input type="checkbox" name="allowLegacyMd5" value="true"> Allow legacy MD5 algorithms</label> ' +
+      "(weak; enable only if this API requires them).</p>"
+      : mode === "apiKey" ? field("Header name (API key only)", "headerName") : "";
+  return page(res, 200, `<h2>${modeLabels.get(mode)}${grant ? ` — ${grant.label}` : ""}</h2>` + form("confirm",
+    hidden("ticket", ticket) + hidden("kind", "credential") + hidden("mode", grant?.mode ?? mode) +
+    (grant ? hidden("grant", selectedGrant) : "") +
+    field("Alias (enter an existing alias to replace it)", "alias") + field("Trusted HTTPS origin", "origin") + fields,
+    "Review credential change"));
+}
+
+function sessionControls(profile, name, ticket, oauth, revision) {
+  if (profile.mode !== "oauthAuthorizationCode") return "";
+  if (!oauth) return "<p>Sign in or out in the owning MCP instance's settings panel.</p>";
+  const status = oauth.status(name, revision);
+  const actions = status === "pending" ? ["cancel-sign-in", "sign-out"] :
+    status === "signed-in" ? ["sign-in", "sign-out"] : ["sign-in"];
+  const label = { "signed-out": "Signed out", "signed-in": "Signed in", pending: "Sign-in pending" }[status];
+  return `<p>${label} in this instance.</p>` + actions.map((action) =>
+    form("confirm", hidden("ticket", ticket) + hidden("kind", action) + hidden("alias", name), oauthActions.get(action)[0])).join("");
+}
+
+function renderSettings(res, { settings, credentialRevisions }, ticket, oauth, interactive) {
   const config = form("confirm", hidden("ticket", ticket) + hidden("kind", "settings") +
     field("API endpoint (leave blank to remove)", "endpoint", settings.endpoint) +
     "<p>Use an HTTP(S) URL without login information, a query, or a fragment. Do not put secrets in the path.</p>" +
@@ -49,14 +234,15 @@ function renderSettings(res, settings, ticket) {
   "Review settings");
   const profiles = Object.entries(settings.credentials).map(([name, profile]) =>
     `<li><strong>${escape(name)}</strong>: ${escape(profileSummary(profile))} — credential saved.` +
-    form("reveal", hidden("alias", name), "Show") +
+    (profile.mode === "oauthAuthorizationCode" && !profile.clientSecret ? "" : form("reveal", hidden("alias", name), "Show")) +
+    sessionControls(profile, name, ticket, oauth, credentialRevisions[name]) +
     form("confirm", hidden("ticket", ticket) + hidden("kind", "remove") + hidden("alias", name), "Review removal") + "</li>").join("");
-  const edit = form("confirm", hidden("ticket", ticket) + hidden("kind", "credential") +
-    field("Alias (enter an existing alias to replace it)", "alias") +
-    '<p><label>Mode <select name="mode"><option value="bearer">Bearer</option><option value="basic">Basic</option><option value="apiKey">Header API key</option></select></label></p>' +
-    field("Trusted HTTPS origin", "origin") + field("Header name (API key only)", "headerName"), "Review credential change");
-  page(res, 200, config + `<h2>Saved credentials</h2><ul>${profiles || "<li>None</li>"}</ul>` + edit +
-    "<p>Anyone able to reach this local panel can modify settings or reveal credentials. Keep it on this machine.</p>");
+  const edit = form("credential", hidden("ticket", ticket) + '<p><label>Mode <select name="mode">' +
+    [...modeLabels].map(([mode, label]) => `<option value="${mode}">${label}</option>`).join("") +
+    "</select></label></p>", "Configure credential");
+  page(res, 200, '<h2 id="http-policies">Connection and HTTP policies</h2>' + config +
+    `<h2 id="credential-profiles">Saved credentials</h2><ul>${profiles || "<li>None</li>"}</ul>` + edit +
+    "<p>Anyone able to reach this local panel can modify settings or reveal credentials. Keep it on this machine.</p>", interactive);
 }
 
 async function formData(req) {
@@ -76,7 +262,7 @@ async function formData(req) {
   return { params };
 }
 
-export function settingsPanelHandler({ state, store, destinationAllowed }) {
+export function settingsPanelHandler({ state, store, destinationAllowed, oauth }) {
   const tickets = new Map();
   function issue(value) {
     const now = performance.now();
@@ -89,8 +275,135 @@ export function settingsPanelHandler({ state, store, destinationAllowed }) {
   function getTicket(key, step) {
     const stored = tickets.get(key);
     if (stored?.step !== step || stored.until <= performance.now()) return;
-    if (step === "save") tickets.delete(key);
+    if (step !== "edit" && !step.endsWith("-edit")) tickets.delete(key);
     return stored;
+  }
+
+  async function handleProfiles(req, res, action, exactOrigin) {
+    if (action === "state") {
+      if (req.method !== "GET") return json(res, 405, { error: "Use GET." });
+      const current = await store.read();
+      if (current.kind !== "ok") return json(res, 503, { error: unavailable });
+      oauth?.prune(current);
+      const profiles = Object.entries(current.settings.credentials).map(([name, profile]) => ({
+        alias: name, metadata: publicMetadata(profile),
+        reveal: profile.mode !== "oauthAuthorizationCode" || !!profile.clientSecret,
+        ...(profile.mode === "oauthAuthorizationCode" && {
+          session: oauth ? oauth.status(name, current.credentialRevisions[name]) : "standalone",
+        }),
+      }));
+      return json(res, 200, { profiles, ticket: issue({ step: "profiles-edit", stamp: current.stamp }) });
+    }
+    if (req.method !== "POST") return json(res, 405, { error: "Use POST." });
+    if (!exactOrigin) return json(res, 403, { error: "Invalid Origin." });
+    const { status, params } = await formData(req);
+    if (status) {
+      res.setHeader("Connection", "close");
+      return json(res, status, { error: "Unsupported or invalid form input." });
+    }
+    const current = await store.read();
+    if (current.kind !== "ok") return json(res, 503, { error: unavailable });
+    oauth?.prune(current);
+    const { settings, stamp, credentialRevisions } = current;
+    const ticket = getTicket(params.get("ticket"), action === "review" ? "profiles-edit" : "profiles-save");
+    if (ticket?.stamp !== stamp) return json(res, 409, { error: staleEdit });
+    if (action === "review") {
+      const name = params.get("alias");
+      const kind = params.get("kind");
+      if (!alias.safeParse(name).success) return json(res, 400, { error: "Use 1–64 lowercase letters, digits or hyphens, starting with a letter.", field: "alias" });
+      const existing = Object.hasOwn(settings.credentials, name) ? settings.credentials[name] : undefined;
+      if (kind === "add" || kind === "edit") {
+        if (kind === "add" && existing) return json(res, 400, { error: "This alias is already in use. Choose a different alias or edit the existing profile.", field: "alias" });
+        if (kind === "edit" && !existing) return json(res, 409, { error: staleEdit });
+        if (kind === "add" && Object.keys(settings.credentials).length >= 64) return json(res, 400, { error: "At most 64 profiles can be saved." });
+        const parsed = parseProfileMetadata(params, settings, name);
+        if (parsed.error) return json(res, 400, parsed);
+        return json(res, 200, { kind, alias: name, previous: existing ? publicMetadata(existing) : null, proposed: parsed.data,
+          ticket: issue({ step: "profiles-save", stamp, kind, name, metadata: parsed.data }) });
+      }
+      if (params.size !== 3) return json(res, 400, { error: "Invalid profile action fields." });
+      if (!existing) return json(res, 409, { error: staleEdit });
+      if (kind === "remove") return json(res, 200, { kind, alias: name, previous: publicMetadata(existing), proposed: null,
+        ticket: issue({ step: "profiles-save", stamp, kind, name }) });
+      if (!oauth || existing.mode !== "oauthAuthorizationCode" || !availableSessionActions(oauth.status(name, credentialRevisions[name])).includes(kind)) {
+        return json(res, 409, { error: "This action is no longer available. Reload the profile status." });
+      }
+      const signIn = kind === "sign-in";
+      return json(res, 200, { kind, alias: name,
+        ...(signIn && { provider: new URL(existing.authorizationUrl).origin, callbackUrl: existing.callbackUrl }),
+        ticket: issue({ step: signIn ? "oauth" : "profiles-save", stamp, kind, name, profiles: true }) });
+    }
+
+    const { kind, name, metadata } = ticket;
+    if (kind === "cancel-sign-in" || kind === "sign-out") {
+      if (params.size !== 1) return json(res, 400, { error: "Invalid profile action fields." });
+      const revision = credentialRevisions[name];
+      if (!oauth || !availableSessionActions(oauth.status(name, revision)).includes(kind)) {
+        return json(res, 409, { error: "This action is no longer available. Reload the profile status." });
+      }
+      if (kind === "cancel-sign-in") oauth.cancelSignIn(name, revision);
+      else oauth.signOut(name, revision);
+      return json(res, 200, { cleanupWarning: false });
+    }
+    const next = { ...settings, credentials: { ...settings.credentials } };
+    if (kind === "remove") {
+      if (params.size !== 1) return json(res, 400, { error: "Invalid profile action fields." });
+      delete next.credentials[name];
+    } else {
+      const parsed = parseProfileValue(params, metadata);
+      if (parsed.error) return json(res, 400, parsed);
+      next.credentials[name] = parsed.data;
+    }
+    if (!(await destinationAllowed(next.endpoint))) return json(res, 400, { error: disallowedEndpoint });
+    const saved = await store.save(stamp, next, name);
+    if (saved === "stale") return json(res, 409, { error: staleEdit });
+    if (saved === "invalid") return json(res, 400, { error: "The settings did not pass validation." });
+    if (saved !== "saved" && saved !== "saved_cleanup_warning") {
+      return json(res, 503, { error: "Could not confirm the save. Reload saved settings to check what was committed." });
+    }
+    if (oauth) oauth.prune(await store.read());
+    return json(res, 200, { cleanupWarning: saved === "saved_cleanup_warning" });
+  }
+
+  async function writeSection(req, res, { section, action }, exactOrigin) {
+    if (req.method !== "POST") return json(res, 405, { error: "Use POST." });
+    if (!exactOrigin) return json(res, 403, { error: "Invalid Origin." });
+    const { status, params } = await formData(req);
+    if (status) {
+      res.setHeader("Connection", "close");
+      return json(res, status, { error: "Unsupported or invalid form input." });
+    }
+    const reviewing = action === "review";
+    const fields = reviewing ? section.fields : [];
+    if (!params.has("ticket") || params.size !== fields.length + 1 || fields.some((key) => !params.has(key))) {
+      return json(res, 400, { error: "Invalid settings fields." });
+    }
+    const current = await store.read();
+    if (current.kind !== "ok") return json(res, 503, { error: unavailable });
+    const ticket = getTicket(params.get("ticket"), `${section.id}-${reviewing ? "edit" : "save"}`);
+    if (ticket?.stamp !== current.stamp) return json(res, 409, { error: staleEdit });
+    if (reviewing) {
+      const parsed = section.parse(params);
+      if (parsed.error) return json(res, 400, parsed);
+      if (section === connection && !(await destinationAllowed(parsed.data.endpoint))) {
+        return json(res, 400, { error: disallowedEndpoint, field: "endpoint" });
+      }
+      const previous = section.snapshot(current.settings);
+      const proposed = section.snapshot(parsed.data);
+      if (JSON.stringify(previous) === JSON.stringify(proposed)) return json(res, 400, { error: "The settings have not changed." });
+      const preview = section.preview ?? ((values) => values);
+      return json(res, 200, { previous: preview(previous), proposed: preview(proposed),
+        ticket: issue({ step: `${section.id}-save`, stamp: current.stamp, patch: parsed.data }) });
+    }
+    if (section === connection && !(await destinationAllowed(ticket.patch.endpoint))) {
+      return json(res, 400, { error: disallowedEndpoint, field: "endpoint" });
+    }
+    const saved = await store.save(current.stamp, { ...current.settings, ...ticket.patch });
+    if (saved === "stale") return json(res, 409, { error: staleEdit });
+    if (saved !== "saved" && saved !== "saved_cleanup_warning") {
+      return json(res, 503, { error: "Could not confirm the save. Reload saved settings to check what was committed." });
+    }
+    return json(res, 200, { cleanupWarning: saved === "saved_cleanup_warning" });
   }
 
   async function handle(req, res) {
@@ -102,12 +415,34 @@ export function settingsPanelHandler({ state, store, destinationAllowed }) {
     if (req.method === "GET" && req.url === "/health") {
       return reply(res, 200, JSON.stringify({ instanceId: state.instanceId }), "application/json; charset=utf-8");
     }
-    if (req.method === "GET" && req.url === "/") {
-      const current = await store.read();
-      if (current.kind !== "ok") return page(res, 503, unavailable);
-      return renderSettings(res, current.settings, issue({ step: "edit", stamp: current.stamp }));
+    const asset = connectionAssets.get(req.url);
+    if (asset) {
+      if (req.method !== "GET") return page(res, 405, "Use GET.");
+      const [file, type] = asset;
+      const bytes = await readFile(file).catch(() => undefined);
+      if (!bytes) return page(res, 404, "Panel asset unavailable.");
+      return reply(res, 200, bytes, type);
     }
-    if (!["/confirm", "/save", "/reveal"].includes(req.url)) return page(res, 404, "Not found.");
+    const route = sectionRoutes.get(req.url);
+    if (route) {
+      const { section, action } = route;
+      if (action !== "state") return writeSection(req, res, route, exact("origin", url.origin));
+      if (req.method !== "GET") return json(res, 405, { error: "Use GET." });
+      const current = await store.read();
+      if (current.kind !== "ok") return json(res, 503, { error: unavailable });
+      return json(res, 200, { ...section.snapshot(current.settings), ...section.info,
+        ticket: issue({ step: `${section.id}-edit`, stamp: current.stamp }) });
+    }
+    const profileAction = profileRoutes.get(req.url);
+    if (profileAction) return handleProfiles(req, res, profileAction, exact("origin", url.origin));
+    if (req.method === "GET" && (req.url === "/" || req.url === "/http-policies" || req.url === profilePath || req.url === "/classic")) {
+      const interactive = req.url !== "/classic";
+      const current = await store.read();
+      if (current.kind !== "ok") return page(res, 503, `<p>${unavailable}</p>`, interactive);
+      oauth?.prune(current);
+      return renderSettings(res, current, issue({ step: "edit", stamp: current.stamp }), oauth, interactive);
+    }
+    if (!["/credential", "/confirm", "/save", "/reveal", ...(oauth ? ["/oauth"] : [])].includes(req.url)) return page(res, 404, "Not found.");
     if (req.method !== "POST") return page(res, 405, "Use POST.");
     if (!exact("origin", url.origin)) return page(res, 403, "Invalid Origin.");
     const { status, params } = await formData(req);
@@ -117,15 +452,25 @@ export function settingsPanelHandler({ state, store, destinationAllowed }) {
     }
     const current = await store.read();
     if (current.kind !== "ok") return page(res, 503, unavailable);
-    const { settings, stamp } = current;
+    oauth?.prune(current);
+    const { settings, stamp, credentialRevisions } = current;
     const name = params.get("alias");
     const known = alias.safeParse(name).success && Object.hasOwn(settings.credentials, name);
+
+    if (req.url === "/credential") {
+      if (getTicket(params.get("ticket"), "edit")?.stamp !== stamp) return page(res, 409, stale);
+      return credentialForm(res, params.get("mode"), params.get("ticket"), params.get("grant"));
+    }
 
     if (req.url === "/reveal") {
       if (!known) return page(res, 404, "Credential not found.");
       const profile = settings.credentials[name];
-      const shown = profile.mode === "basic" ? { username: profile.username, password: profile.password }
-        : profile.mode === "bearer" ? { token: profile.token } : { key: profile.key };
+      if (profile.mode === "oauthAuthorizationCode" && !profile.clientSecret) return page(res, 200, "This public OAuth client has no saved secret.");
+      const shown = profile.mode === "oauthPasswordCredentials"
+        ? { username: profile.username, password: profile.password, ...(profile.clientSecret && { clientSecret: profile.clientSecret }) }
+        : profile.mode === "basic" || profile.mode === "digest" ? { username: profile.username, password: profile.password }
+          : profile.mode === "bearer" ? { token: profile.token }
+          : grantByMode.has(profile.mode) ? { clientSecret: profile.clientSecret } : { key: profile.key };
       return page(res, 200, `<h2>Saved value</h2><dl>${Object.entries(shown).map(([label, value]) =>
         `<dt>${label}</dt><dd><pre>${escape(value)}</pre></dd>`).join("")}</dl>`);
     }
@@ -133,14 +478,20 @@ export function settingsPanelHandler({ state, store, destinationAllowed }) {
     if (req.url === "/confirm") {
       if (getTicket(params.get("ticket"), "edit")?.stamp !== stamp) return page(res, 409, stale);
       const kind = params.get("kind");
+      if (oauthActions.has(kind)) {
+        if (!oauth || !known || settings.credentials[name].mode !== "oauthAuthorizationCode") return page(res, 404, "Action not available.");
+        const profile = settings.credentials[name];
+        const ticket = issue({ step: "oauth", stamp, kind, name });
+        const details = kind === "sign-in" ? `<p>Authorize ${escape(name)} at ${escape(new URL(profile.authorizationUrl).origin)} ` +
+          `using the registered callback ${escape(profile.callbackUrl)}.</p>` : "<p>This only affects this MCP instance. It does not revoke access at the provider.</p>";
+        return page(res, 200, details + form("oauth", hidden("ticket", ticket), oauthActions.get(kind)[1]));
+      }
       if (kind === "settings") {
-        const allowlist = params.get("allowedResponseHeaders")?.trim();
-        const decimal = (key) => /^[0-9]+$/.test(params.get(key) ?? "") ? Number(params.get(key)) : NaN;
         const visible = params.get("returnResponseHeaderValues");
         const proposed = ordinarySettings.safeParse({ endpoint: params.get("endpoint") || undefined,
-          timeoutMs: decimal("timeoutMs"), httpBodyLimitBytes: decimal("httpBodyLimitBytes"),
+          timeoutMs: numberField(params, "timeoutMs"), httpBodyLimitBytes: numberField(params, "httpBodyLimitBytes"),
           returnResponseHeaderValues: visible === null ? false : visible === "true" ? true : null,
-          allowedResponseHeaders: allowlist ? allowlist.split(",") : [] });
+          allowedResponseHeaders: namesField(params) });
         if (!proposed.success) return page(res, 400, "Invalid settings. Check the endpoint, limits, and header names.");
         if (!(await destinationAllowed(proposed.data.endpoint))) return page(res, 400, "The API endpoint cannot be the PostMate settings panel. Set a different API endpoint.");
         const ticket = issue({ step: "save", stamp, kind, ordinary: proposed.data });
@@ -154,15 +505,48 @@ export function settingsPanelHandler({ state, store, destinationAllowed }) {
         return page(res, 200, `<p>Remove ${escape(name)} from active settings. Its previous value may remain in history.</p>` + confirm(ticket));
       }
       const mode = params.get("mode");
-      const metadata = credentialMetadata.safeParse({ mode, origin: params.get("origin"),
-        ...(mode === "apiKey" && { headerName: params.get("headerName") }) });
-      if (!metadata.success) return page(res, 400, "Invalid credential metadata. Use an HTTPS origin and a valid API key header name.");
+      const grant = grantByMode.get(mode);
+      const legacy = mode === "oauthPasswordCredentials";
+      const metadata = parseProfileMetadata(params, settings, name);
+      if (metadata.error) return page(res, 400, (metadata.field === "legacyOptIn" ? legacyWarning : "") + `<p>${escape(metadata.error)}</p>`);
       const ticket = issue({ step: "save", stamp, kind, name, metadata: metadata.data });
-      const fields = mode === "basic" ? field("Username", "username") + field("Password", "value", "", "password")
-        : field(mode === "bearer" ? "Bearer token" : "API key", "value", "", "password");
-      return page(res, 200, `<p>${known ? "Replace" : "Add"} ${escape(name)}: ${escape(profileSummary(metadata.data))}.</p>` +
+      const userPassword = mode === "basic" || mode === "digest";
+      const userFields = userPassword || legacy ? field("Username", "username") + field("Password", legacy ? "password" : "value", "", "password") : "";
+      const fields = userFields + (userPassword || metadata.data.clientAuth === "none" ? "" :
+        field(mode === "bearer" ? "Token" : grant ? "Client Secret" : "API key", "value", "", "password"));
+      const code = metadata.data.mode === "oauthAuthorizationCode" ?
+        `<dt>Callback URL</dt><dd>${escape(metadata.data.callbackUrl)}</dd><dt>Authorization URL</dt><dd>${escape(metadata.data.authorizationUrl)}</dd>` : "";
+      const reviewOAuth = grant ? `<dl>${code}<dt>Access Token URL</dt><dd>${escape(metadata.data.tokenUrl)}</dd>` +
+        `<dt>Client ID</dt><dd>${escape(metadata.data.clientId)}</dd><dt>Scope</dt><dd>${escape(metadata.data.scope ?? "Not specified")}</dd>` +
+        `<dt>Token endpoint client authentication</dt><dd>${escape(metadata.data.clientAuth ?? "Automatic")}</dd></dl>` : "";
+      return page(res, 200, `<p>${known ? "Replace" : "Add"} ${escape(name)}: ${escape(profileSummary(metadata.data))}.</p>` + reviewOAuth + (legacy ? legacyWarning : "") +
+        (metadata.data.mode === "digest" ? `<p>Legacy MD5 algorithms: ${metadata.data.allowLegacyMd5 ? "enabled (weak)" : "disabled"}.</p>` : "") +
         "<p>Values are stored in plaintext. Anyone who can read settings or history can read them. Replacing a value does not erase it from retained history.</p>" +
         confirm(ticket, fields));
+    }
+
+    if (req.url === "/oauth") {
+      const action = getTicket(params.get("ticket"), "oauth");
+      if (action?.stamp !== stamp || params.size !== 1) return page(res, 409, stale);
+      const revision = credentialRevisions[action.name];
+      if (action.kind === "sign-in") {
+        if (action.profiles && !availableSessionActions(oauth.status(action.name, revision)).includes("sign-in")) {
+          return page(res, 409, `A sign-in is already pending. <a href="${profilePath}">Return to Credential Profiles</a>.`);
+        }
+        const location = await oauth.beginSignIn(action.name, revision);
+        if (!location) return page(res, 409, "Could not start sign-in. Check the saved API origin and that the callback address and port are available.");
+        if (action.profiles) return page(res, 200,
+          `<p><a rel="noreferrer" href="${escape(location)}">Continue to authorization provider</a></p>` +
+          `<p>After signing in, return to the original tab and refresh the session status, or <a href="${profilePath}">open Credential Profiles here</a>.</p>`);
+        res.writeHead(303, { Location: location, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" }).end();
+      } else if (action.kind === "cancel-sign-in") {
+        oauth.cancelSignIn(action.name, revision);
+        page(res, 200, "Sign-in canceled in this instance.");
+      } else {
+        oauth.signOut(action.name, revision);
+        page(res, 200, "Signed out in this instance.");
+      }
+      return;
     }
 
     const ticket = getTicket(params.get("ticket"), "save");
@@ -171,15 +555,13 @@ export function settingsPanelHandler({ state, store, destinationAllowed }) {
     if (ticket.kind === "settings") next = { ...ticket.ordinary, credentials: settings.credentials };
     if (ticket.kind === "remove") delete next.credentials[ticket.name];
     if (ticket.kind === "credential") {
-      const value = params.get("value");
-      const { metadata } = ticket;
-      const profile = credential.safeParse({ ...metadata, ...(metadata.mode === "basic"
-        ? { username: params.get("username"), password: value } : metadata.mode === "bearer" ? { token: value } : { key: value }) });
-      if (!profile.success) return page(res, 400, "Missing or invalid credential. Review the change and submit a new value.");
+      const profile = parseProfileValue(params, ticket.metadata);
+      if (profile.error) return page(res, 400, escape(profile.error));
       next.credentials[ticket.name] = profile.data;
     }
     if (!(await destinationAllowed(next.endpoint))) return page(res, 400, "The API endpoint cannot be the PostMate settings panel. Set a different API endpoint.");
-    const saved = await store.save(stamp, next);
+    const saved = await store.save(stamp, next, ticket.name);
+    if (oauth && (saved === "saved" || saved === "saved_cleanup_warning")) oauth.prune(await store.read());
     if (saved === "stale") return page(res, 409, stale);
     if (saved === "invalid") return page(res, 400, "The settings did not pass validation.");
     if (saved === "saved_cleanup_warning") return page(res, 200,
