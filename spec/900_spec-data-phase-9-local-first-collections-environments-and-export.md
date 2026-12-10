@@ -1,9 +1,9 @@
 ---
-title: 'Phase 7: Local-First Collections, Environments & Export'
+title: 'Phase 9: Local-First Collections, Environments & Export'
 date_created: 2026-11-30
 ---
 
-# Phase 7: Local-First Collections, Environments & Export
+# Phase 9: Local-First Collections, Environments & Export
 
 **Status:** TO-BE
 

@@ -1,9 +1,9 @@
 ---
-title: 'Phase 8: Request Chaining, Assertions & Session State'
+title: 'Phase 10: Request Chaining, Assertions & Session State'
 date_created: 2026-11-30
 ---
 
-# Phase 8: Request Chaining, Assertions & Session State
+# Phase 10: Request Chaining, Assertions & Session State
 
 **Status:** TO-BE
 

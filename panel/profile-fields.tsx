@@ -10,19 +10,18 @@ type GrantMode = keyof typeof grantNames;
 export type Mode = keyof typeof modeNames | GrantMode;
 export const isOAuth = (mode: Mode): mode is GrantMode => Object.hasOwn(grantNames, mode);
 export const modeName = (mode: Mode) => isOAuth(mode) ? `OAuth 2.0 — ${grantNames[mode]}` : modeNames[mode];
-const labels = { origin: "Trusted HTTPS origin", headerName: "Header name (API key only)", allowLegacyMd5: "Allow legacy MD5 algorithms",
+const labels = { headerName: "Header name (API key only)", allowLegacyMd5: "Allow legacy MD5 algorithms",
   tokenUrl: "Access Token URL", clientId: "Client ID", scope: "Scope", clientAuth: "Token endpoint client authentication",
   authorizationUrl: "Authorization URL", callbackUrl: "Callback URL", stateContext: "State", legacyOptIn: "Enable this legacy grant for this profile" };
 type Field = keyof typeof labels;
-export type Metadata = { mode: Mode; origin: string } & Partial<Record<Exclude<Field, "origin">, string | boolean>>;
+export type Metadata = { mode: Mode } & Partial<Record<Field, string | boolean>>;
 export type Draft = { alias: string; mode: Mode } & Partial<Record<Field, string>>;
 
 function fields(mode: Mode): Field[] {
-  const common: Field[] = ["origin"];
-  if (mode === "apiKey") return [...common, "headerName"];
-  if (mode === "digest") return [...common, "allowLegacyMd5"];
-  if (!isOAuth(mode)) return common;
-  return [...common, ...(mode === "oauthAuthorizationCode" ? ["callbackUrl", "authorizationUrl"] as const : []),
+  if (mode === "apiKey") return ["headerName"];
+  if (mode === "digest") return ["allowLegacyMd5"];
+  if (!isOAuth(mode)) return [];
+  return [...(mode === "oauthAuthorizationCode" ? ["callbackUrl", "authorizationUrl"] as const : []),
     "tokenUrl", "clientId", "scope", "clientAuth", ...(mode === "oauthAuthorizationCode" ? ["stateContext"] as const : []),
     ...(mode === "oauthPasswordCredentials" ? ["legacyOptIn"] as const : [])];
 }
@@ -55,8 +54,7 @@ export function ProfileFields({ draft, editing, disabled, issue, change }: {
   const hints: Partial<Record<string, string>> = {
     alias: editing ? "This name identifies the saved profile and cannot be changed here."
       : "Choose a short name your AI agent can use to select this profile. Use 1–64 lowercase letters, digits, or hyphens. Start with a letter.",
-    origin: "PostMate uses this profile only for API requests to this HTTPS server. Enter the server name and port, if specified, without a path. Example: https://api.example.com.",
-    headerName: "Enter the header name your API expects for its key, such as X-API-Key. Enter the key itself on the confirmation screen.",
+    headerName: "Enter the header name your API expects for its key, such as X-API-Key. Enter the key itself in the separate API key field.",
     authorizationUrl: "Enter the HTTPS address your provider gives you for the browser sign-in step. Do not include passwords, tokens, or secrets in the address.",
     tokenUrl: "Enter the HTTPS address your provider gives you for obtaining access tokens. Do not include passwords, tokens, or secrets in the address.",
     callbackUrl: "After sign-in, the provider sends your browser back to this address on your computer. Use the exact address registered with your provider.",
@@ -75,7 +73,7 @@ export function ProfileFields({ draft, editing, disabled, issue, change }: {
   }
   const error = (key: string) => issue?.field === key && <p id={`${profileFieldId(key)}-error`} role="alert" className="pm-field-error">{issue.message}</p>;
   const mode = draft.mode;
-  const placeholders: Partial<Record<Field, string>> = { origin: "https://api.example.com", callbackUrl: "http://127.0.0.1:8765/callback",
+  const placeholders: Partial<Record<Field, string>> = { callbackUrl: "http://127.0.0.1:8765/callback",
     authorizationUrl: "https://identity.example.com/authorize", tokenUrl: "https://identity.example.com/token", headerName: "X-API-Key" };
   const switchMode = (mode: Mode) => change(profileDraft(draft.alias, mode, draft));
 
@@ -129,7 +127,7 @@ export function ProfileDiff({ previous, proposed }: { previous: Metadata | null;
     return typeof value === "boolean" ? value ? "Enabled" : "Disabled" : value || "Not specified";
   };
   const changed = [...keys].filter(key => shown(previous, key) !== shown(proposed, key));
-  const destinations = fields(proposed.mode).filter(key => key === "origin" || key === "tokenUrl" || key === "authorizationUrl" || key === "callbackUrl");
+  const destinations = fields(proposed.mode).filter(key => key === "tokenUrl" || key === "authorizationUrl" || key === "callbackUrl");
   return <>
     {!changed.length && <p>No profile details changed. Saving still replaces the credential.</p>}
     {destinations.some(key => !changed.includes(key)) && <dl>
@@ -145,19 +143,19 @@ export function ProfileDiff({ previous, proposed }: { previous: Metadata | null;
   </>;
 }
 
-export function CredentialInputs({ metadata, disabled }: { metadata: Metadata; disabled: boolean }) {
+export function CredentialInputs({ metadata, disabled, change }: { metadata: Metadata; disabled: boolean; change: () => void }) {
   const mode = metadata.mode;
   const legacy = mode === "oauthPasswordCredentials";
   const pair = mode === "basic" || mode === "digest";
   const label = mode === "bearer" ? "Token" : isOAuth(mode) ? "Client Secret" : "API key";
   const input = (name: string, title: string, required: boolean, type = "password") => {
-    const id = `confirm-${name}`;
+    const id = `credential-${name}`;
     const label = <label htmlFor={id}>{title}</label>;
     const hint = isOAuth(mode) && name === "value" && !required ? `${id}-hint` : undefined;
     return <div className="pm-policy-field">
       {hint ? <FieldHelp title={title} id={hint} help="Leave blank only if your provider does not require a Client Secret. PostMate will not reuse a previously saved secret.">{label}</FieldHelp> : label}
-      <input id={id} name={name} type={type} autoComplete={type === "password" ? "new-password" : "off"}
-        aria-describedby={hint} spellCheck={false} readOnly={disabled} required={required} maxLength={8192} />
+      <input id={id} name={name} type={type} data-credential-input autoComplete={type === "password" ? "new-password" : "off"}
+        aria-describedby={hint} spellCheck={false} readOnly={disabled} required={required} maxLength={8192} onChange={change} />
     </div>;
   };
   return <>

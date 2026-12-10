@@ -16,7 +16,7 @@ This is not authentication of the MCP client to PostMate. Deliver the required p
 ## 2. Definitions
 
 - **MCP:** Model Context Protocol, through which the host calls `http_request`.
-- **Credential alias:** Non-secret name of a locally configured profile. Its resource origin is the authorized API scheme, host, and port.
+- **Credential alias:** Non-secret name of a locally configured profile. [Phase 7](700_spec-tool-phase-7-origin-agnostic-credential-profiles.md) removes the original profile binding to a resource origin; the API request uses the currently saved HTTPS endpoint.
 - **Grant:** The OAuth flow the client uses to obtain an access token from a token endpoint.
 - **PKCE:** Proof Key for Code Exchange. `S256` uses a SHA-256 challenge to bind an authorization code to the client that started the flow.
 - **State:** An unpredictable, single-use value that binds the browser callback to the authorization attempt.
@@ -26,7 +26,7 @@ This is not authentication of the MCP client to PostMate. Deliver the required p
 
 - **REQ-001 — Keep one request tool.** Use the existing `credentialAlias` in `http_request`. No alias still means no managed authentication. Keep its input schema, eight-field result, configured API endpoint, and case-insensitive checks for headers controlled by the selected profile. Do not add a tool to return tokens, start browser authorization, or configure profiles via MCP.
 - **REQ-002 — Configure locally.** The local settings panel is the only configuration and browser-authorization interface. Use the existing review/confirm flow for profile changes. Saving or listing a profile does not contact a provider. A call with an explicit alias can acquire a token for a non-interactive grant or refresh a session in its own instance, but cannot launch a browser or change a profile. Only a deliberate action in that instance's embedded panel starts interactive sign-in or signs out locally. The standalone panel can edit profiles but cannot sign in or out on behalf of an MCP instance.
-- **SEC-001 — Bind destinations.** Resolve and validate the profile, confirm that its resource origin matches the saved API endpoint, and reject conflicting headers before any authentication traffic. Token requests use the separately confirmed, exact token URL, never a caller override or a URL supplied by an API response. Send API credentials only on the intended leg. The HTTPS requirement in SEC-002 excludes plain HTTP settings panel and callback URLs from server-side API and token requests in the new modes. Do not follow redirects on a server-side request.
+- **SEC-001 — Validate destinations.** Resolve and validate the profile, require a saved HTTPS API endpoint, and reject conflicting headers before any authentication traffic. Token requests use the separately confirmed, exact token URL, never a caller override or a URL supplied by an API response. Send API credentials only on the intended leg. The HTTPS requirement in SEC-002 excludes plain HTTP settings panel and callback URLs from server-side API and token requests in the new modes. Do not follow redirects on a server-side request.
 - **SEC-002 — Require verified HTTPS.** Verify certificates and hostnames for all server-side API and token exchanges in the new modes, even if `NODE_TLS_REJECT_UNAUTHORIZED=0` is set. Support a trusted private CA through `NODE_EXTRA_CA_CERTS`. Existing modes retain [Phase 2's TLS policy](201_spec-tool-read-only-http-requests.md#tls-launch-policy). The browser callback is the only plain HTTP exception and binds only to an explicit loopback IP address.
 - **SEC-003 — Protect secrets and session state.** Use the existing local configuration boundary for configured credentials. Issued access and refresh tokens, authorization codes, PKCE verifiers, and pending authorization transactions stay out of persistent settings, settings history, MCP outputs, and diagnostics. Do not expose token endpoint response bodies or headers. For resource responses, apply the [existing managed response policy](203_spec-tool-http-authentication.md#responses-with-a-managed-credential) to known sensitive values and generated authorization/signature headers for the call, including AWS session tokens and literal reflections in header names. This is not a general-purpose sensitive-data filter.
 - **CON-001 — Bounded work.** Use the effective call deadline and cancellation for token acquisition and the API exchange together. Bound token endpoint response size and parse only the expected token fields. No retries of a submitted write or automatic fallback to a different authentication mode. The only extra API attempt is the read-only Digest challenge flow defined below.
@@ -35,7 +35,7 @@ This is not authentication of the MCP client to PostMate. Deliver the required p
 
 ### Local profile fields
 
-Every new profile uses the existing alias and resource HTTPS origin. The fields below extend the local profile model; they are not MCP inputs. Fields from other modes are rejected rather than silently ignored.
+Every new profile uses the existing alias. The fields below extend the local profile model; they are not MCP inputs. Fields from other modes are rejected rather than silently ignored.
 
 | Mode | Required fields | Optional fields and defaults |
 | --- | --- | --- |
@@ -77,7 +77,7 @@ Use the following English labels with the exact spelling and capitalization show
 ### Digest Auth
 
 - **Digest-001 — Challenge handling.** Process valid `WWW-Authenticate: Digest` challenges under [RFC 7616](https://www.rfc-editor.org/rfc/rfc7616.html). Support `qop=auth` and `auth-int` using the prepared entity bytes; prefer the stronger supported algorithm. Support SHA-256 and SHA-512/256, including session variants. Allow MD5 variants only with explicit legacy opt-in. Reject malformed or unsupported challenges; do not fall back to Basic or send the password in plaintext.
-- **Digest-002 — Prevent write replay.** For `GET`, `HEAD`, and `OPTIONS`, allow one authenticated follow-up after a usable `401` challenge from the exact configured HTTPS origin. For `POST`, `PUT`, `PATCH`, and `DELETE`, require a usable cached challenge learned through an explicit authenticated read with the same profile. Fail before sending a write if no matching challenge exists; do not probe or retry the write. Scope cached challenges to the profile revision, origin, realm, and approved URI protection space. An invalid or stale challenge invalidates the applicable cached state without replaying a write.
+- **Digest-002 — Prevent write replay.** For `GET`, `HEAD`, and `OPTIONS`, allow one authenticated follow-up after a usable `401` challenge from the exact configured HTTPS origin. For `POST`, `PUT`, `PATCH`, and `DELETE`, require a usable cached challenge learned through a successful read authenticated with the same profile. [Phase 6](600_spec-tool-phase-6-active-credential-profiles.md#43-http-credential-selection) allows that read to use an active profile or an explicit alias. Fail before sending a write if no matching challenge exists; do not probe or retry the write. Scope cached challenges to the profile revision, origin, realm, and approved URI protection space. An invalid or stale challenge invalidates the applicable cached state without replaying a write.
 
 ### AWS Signature Version 4 (conditional follow-up)
 
@@ -90,7 +90,7 @@ Preserve ordinary validation and the [existing error precedence](203_spec-tool-h
 
 ## 5. Acceptance criteria
 
-- **AC-001:** Both MCP revisions advertise the existing tools and schemas. No Auth, API key, Bearer, and Basic calls retain their wire behavior, response policy, and TLS behavior. Invalid aliases, mismatched origins, and conflicting headers produce no API or token request.
+- **AC-001:** Both MCP revisions advertise the existing tools and schemas. No Auth, API key, Bearer, and Basic calls retain their wire behavior, response policy, and TLS behavior. Invalid aliases, managed requests to HTTP, and conflicting headers produce no API or token request.
 - **AC-002:** Local HTTPS fixtures verify Client Credentials with both client authentication methods, scope, token reuse and expiry, bounded responses, timeout and cancellation. A legacy profile cannot exchange credentials until opted in; after opt-in only its selected token endpoint receives its username and password.
 - **AC-003:** Tests verify public and confidential Code flows, `S256`, exact callback matching, distinct provider callbacks, unpredictable one-time state, denial and expiry, and no token exchange for a wrong state or replay. With two MCP instances using the same settings and alias, signing in through the first panel authorizes only the first instance; the second returns `authorization_required` without refreshing or sending a request to the API. After an independent sign-in on the second, signing out or restarting the first does not end the second's session. Check the one-use limit for no-expiry tokens, rotated refresh tokens, concurrent calls, and rejection of stale results after sign-out or profile changes.
 - **AC-004:** The new modes reject untrusted certs even with the Node TLS exception set, do not follow HTTP redirects, reject plain HTTP API and token URLs (including settings panel and callback URLs), and do not disclose credentials, codes, or tokens in MCP responses, diagnostics, or history. Fixtures reflect synthetic sensitive values through headers and bodies to verify the resource response policy.
@@ -114,7 +114,7 @@ Reuse aliases to avoid a second request API or placing credentials in model cont
 
 ## 9. Examples and edge cases
 
-- `credentialAlias: "service-staging"` selects an OAuth Client Credentials profile. PostMate obtains a token from its token URL and sends it only to the saved staging API origin. Changing the API endpoint to another origin prevents both exchanges.
+- `credentialAlias: "service-staging"` selects an OAuth Client Credentials profile. PostMate obtains a token from its configured token URL and sends it to the currently saved HTTPS API endpoint. Changing the API origin does not change provider requests, and a usable token can be reused at the new destination.
 - `credentialAlias: "user-staging"` without a local browser session returns `authorization_required`; the user starts sign-in in the panel, not in chat. A request with Digest to modify data requires a valid cached challenge first.
 
 ## 10. Validation and delivery order

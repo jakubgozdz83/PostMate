@@ -26,8 +26,10 @@ export function CredentialProfiles() {
   const [notice, setNotice] = useState<{ label: string; warning: boolean; settings: boolean } | null>(null);
   const [busy, setBusy] = useState<"loading" | "reviewing" | "saving" | null>("loading");
   const submitting = useRef(false);
+  const editorForm = useRef<HTMLFormElement>(null);
   const message = useRef<HTMLDivElement>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
+  const editorHeading = useRef<HTMLHeadingElement>(null);
+  const reviewHeading = useRef<HTMLHeadingElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const editorKind = editor?.kind;
   const locked = !!busy || !!issue?.reload;
@@ -41,7 +43,8 @@ export function CredentialProfiles() {
   useEffect(() => {
     if (issue?.field) document.getElementById(profileFieldId(issue.field))?.focus();
     else if (issue || notice) message.current?.focus();
-    else if (review || editorKind) heading.current?.focus();
+    else if (review) reviewHeading.current?.focus();
+    else if (editorKind) editorHeading.current?.focus();
   }, [issue, notice, review, editorKind]);
 
   async function readSaved(signal?: AbortSignal) {
@@ -65,10 +68,15 @@ export function CredentialProfiles() {
     catch (error) {
       const rejected = error instanceof RequestFailure;
       if (phase === "saving") setReview(null);
+      if (phase === "reviewing") clearCredentialInputs();
       setIssue(rejected ? { message: error.message, field: error.field, reload: error.status === 409 || error.status === 503 } :
         phase === "saving" ? { message: "Could not confirm the action. Reload to check the saved profile or session status.", reload: true } :
           { message: "Could not review this action. No change was saved." });
     } finally { submitting.current = false; setBusy(null); }
+  }
+
+  function clearCredentialInputs() {
+    editorForm.current?.querySelectorAll<HTMLInputElement>("input[data-credential-input]").forEach(input => { input.value = ""; });
   }
 
   const reload = () => run("loading", async () => { setEditor(null); setReview(null); await readSaved(); });
@@ -97,15 +105,22 @@ export function CredentialProfiles() {
     });
   }
 
-  function confirm(form: HTMLFormElement) {
+  function confirm() {
     if (!review || review.kind === "sign-in" || locked || submitting.current) return;
     const operation = review;
-    const values: Record<string, string> = {};
-    new FormData(form).forEach((value, key) => { values[key] = String(value); });
-    // Credential values are only used for this POST and are never put in React state.
-    form.reset();
+    const replacing = operation.kind === "add" || operation.kind === "edit";
+    const form = editorForm.current;
+    if (replacing && !form) return;
+    const values = replacing && form ? new FormData(form) : null;
+    const fields: Record<string, string> = {};
+    for (const key of ["username", "password", "value"]) {
+      const value = values?.get(key);
+      if (typeof value === "string") fields[key] = value;
+    }
+    // These values are only used for the confirmed POST, never for review or in React state.
+    clearCredentialInputs();
     void run("saving", async () => {
-      const result = await request<{ cleanupWarning: boolean }>(`${route}/save`, { ...values, ticket: operation.ticket });
+      const result = await request<{ cleanupWarning: boolean }>(`${route}/save`, { ...fields, ticket: operation.ticket });
       setReview(null);
       setEditor(null);
       setNotice({ label: `${outcome[operation.kind]}: ${operation.alias}.`, warning: result.cleanupWarning,
@@ -117,7 +132,22 @@ export function CredentialProfiles() {
   const panelDirty = !!editor?.changed || !!review && review.kind !== "sign-in";
   return <SettingsLayout title="Credential Profiles" dirty={panelDirty} saving={busy === "saving"}>
     <SaveFeedback state={{ saved, issue, notice, busy, reload }} savedLabel={notice?.label ?? ""} message={message} settingsChange={notice?.settings} />
-    {saved && (review ? review.kind === "sign-in" ? <form className="pm-card" method="post" action="/oauth" target="_blank" rel="noopener"
+    {saved && <>
+    {editor && <div hidden={!!review}>
+      <form ref={editorForm} className="pm-card" method="post" aria-labelledby="profile-editor"
+        onSubmit={event => { event.preventDefault(); if (!review) reviewAction(editor.kind, metadataFields(editor.draft)); }}>
+        <CardHeading title={editorKind === "add" ? "Add profile" : "Edit profile"} id="profile-editor" heading={editorHeading}
+          status={editor.changed && <span className="pm-status">Unsaved changes</span>} />
+        <ProfileFields draft={editor.draft} editing={editorKind === "edit"} disabled={locked} issue={issue}
+          change={draft => { setEditor({ ...editor, draft, changed: true }); setIssue(null); }} />
+        <p className="pm-warning">Enter new credentials. They are stored in plaintext in local settings and retained history.</p>
+        <CredentialInputs key={editor.draft.mode} metadata={editor.draft} disabled={locked}
+          change={() => { if (!editor.changed) setEditor({ ...editor, changed: true }); setIssue(null); }} />
+        <div className="pm-actions"><button disabled={locked}>{busy === "reviewing" ? "Checking profile…" : "Review profile"}</button>
+          <button disabled={!!busy} type="button" className="pm-secondary" onClick={discard}>Back to profiles</button></div>
+      </form>
+    </div>}
+    {review ? review.kind === "sign-in" ? <form className="pm-card" method="post" action="/oauth" target="_blank" rel="noopener"
       aria-labelledby="profile-review" onSubmit={event => {
         if (locked || submitting.current) { event.preventDefault(); return; }
         submitting.current = true;
@@ -128,21 +158,20 @@ export function CredentialProfiles() {
           setNotice({ label: "Continue in the new tab, then return here and refresh session status.", warning: false, settings: false });
         }, 0);
       }}>
-      <CardHeading title={`Review sign in: ${review.alias}`} id="profile-review" heading={heading} />
+      <CardHeading title={`Review sign in: ${review.alias}`} id="profile-review" heading={reviewHeading} />
       <p className="pm-wrap">Authorize this profile at {review.provider} with the registered callback {review.callbackUrl}.</p>
       <p className="pm-muted">The session belongs to this MCP instance. Authorization opens in a new tab.</p>
       <input type="hidden" name="ticket" value={review.ticket} />
       <div className="pm-actions"><button disabled={locked}>Confirm and sign in</button><button type="button" className="pm-secondary" onClick={discard}>Cancel</button></div>
     </form> : <form className="pm-card" method="post" aria-labelledby="profile-review" aria-busy={busy === "saving"}
-      onSubmit={event => { event.preventDefault(); confirm(event.currentTarget); }}>
-      <CardHeading id="profile-review" heading={heading} title={`${review.kind === "add" ? "Add profile" : review.kind === "edit" ? "Replace profile" :
+      onSubmit={event => { event.preventDefault(); confirm(); }}>
+      <CardHeading id="profile-review" heading={reviewHeading} title={`${review.kind === "add" ? "Add profile" : review.kind === "edit" ? "Replace profile" :
         review.kind === "remove" ? "Remove profile" : review.kind === "sign-out" ? "Sign out locally" : "Cancel sign-in"}: ${review.alias}`} />
       {(review.kind === "add" || review.kind === "edit") && <>
         <ProfileDiff previous={review.previous} proposed={review.proposed} />
         {review.proposed.mode === "oauthPasswordCredentials" && <LegacyGrantWarning />}
         {review.proposed.mode === "digest" && review.proposed.allowLegacyMd5 && <p className="pm-warning">Legacy MD5 is enabled for this profile.</p>}
-        <p className="pm-warning">Credentials are stored in plaintext in local settings and retained history. Enter new values; replacing a profile does not erase old values from history.</p>
-        <CredentialInputs metadata={review.proposed} disabled={locked} />
+        <p className="pm-warning">Credentials are stored in plaintext in local settings and retained history. Replacing a profile does not erase old values from history.</p>
       </>}
       {review.kind === "remove" && <p>This removes the selected {modeName(review.previous.mode)} profile from active settings. Its credentials may remain in retained history.</p>}
       <p className="pm-muted">{review.kind === "sign-out" || review.kind === "cancel-sign-in"
@@ -152,20 +181,13 @@ export function CredentialProfiles() {
         review.kind === "sign-out" ? "Confirm sign out" : review.kind === "cancel-sign-in" ? "Cancel sign-in attempt" : "Confirm and save"}</button>
         {editor ? <button disabled={!!busy} type="button" className="pm-secondary" onClick={() => { setReview(null); setIssue(null); }}>Back to edit</button> :
           <button disabled={!!busy} type="button" className="pm-secondary" onClick={discard}>Back to profiles</button>}</div>
-    </form> : editor ? <form className="pm-card" aria-labelledby="profile-editor" onSubmit={event => { event.preventDefault(); reviewAction(editor.kind, metadataFields(editor.draft)); }}>
-      <CardHeading title={editorKind === "add" ? "Add profile" : "Edit profile"} id="profile-editor" heading={heading}
-        status={editor.changed && <span className="pm-status">Unsaved changes</span>} />
-      <ProfileFields draft={editor.draft} editing={editorKind === "edit"} disabled={locked} issue={issue}
-        change={draft => { setEditor({ ...editor, draft, changed: true }); setIssue(null); }} />
-      <div className="pm-actions"><button disabled={locked}>{busy === "reviewing" ? "Checking profile…" : "Review profile"}</button>
-        <button disabled={!!busy} type="button" className="pm-secondary" onClick={discard}>Back to profiles</button></div>
-    </form> : <section className="pm-card" aria-labelledby="saved-profiles">
+    </form> : !editor && <section className="pm-card" aria-labelledby="saved-profiles">
       <h2 id="saved-profiles">Saved profiles</h2>
-      <p className="pm-muted">Pass a saved alias as <code>credentialAlias</code> in <code>http_request</code>. Omit it to use No Auth; no profile is needed.</p>
+      <p className="pm-muted">Pass a saved alias as <code>credentialAlias</code> in <code>http_request</code>. If omitted, the calling MCP instance uses its active profile, if set. Pass <code>null</code> to use No Auth for one request.</p>
       {saved.profiles.some(({ session }) => session === "standalone") && <p className="pm-muted">To sign in or out, ask the AI agent that will use this profile to open the PostMate panel with the <code>settings</code> tool.</p>}
       {!saved.profiles.length && <p>No profiles saved.</p>}
       {saved.profiles.map(profile => <article key={profile.alias} className="pm-profile">
-        <h3>{profile.alias}</h3><p>{modeName(profile.metadata.mode)} · {profile.metadata.origin}</p>
+        <h3>{profile.alias}</h3><p>{modeName(profile.metadata.mode)}</p>
         {profile.session === "standalone" ? <p className="pm-muted">Configured. Session controls are unavailable in this panel.</p> :
           profile.session && <p className="pm-status">{statusLabels[profile.session]} in this MCP instance</p>}
         <div className="pm-actions">
@@ -180,7 +202,8 @@ export function CredentialProfiles() {
       <div className="pm-actions"><button ref={addButton} disabled={locked} type="button" onClick={() => begin()}>Add profile</button>
         {saved.profiles.some(({ session }) => session && session !== "standalone") &&
           <button disabled={locked} type="button" className="pm-secondary" onClick={() => void reload()}>Refresh session status</button>}</div>
-    </section>)}
+    </section>}
+    </>}
   </SettingsLayout>;
 }
 

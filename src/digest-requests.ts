@@ -3,22 +3,23 @@ import type { DigestChallenge } from "./digest-auth.js";
 import { readHttp } from "./http-read.mjs";
 import type { CredentialRedaction } from "./http-authentication.js";
 import type { DigestProfile } from "./local-settings.js";
-import { monotonicNow, randomBytes, waitForSignal } from "./node-runtime.mjs";
+import { monotonicNow, randomBytes, URL, waitForSignal } from "./node-runtime.mjs";
 import type { settingsStore } from "./settings-store.mjs";
 import { validRequestHeaders } from "./read-config.js";
 
 const cacheMs = 5 * 60_000;
+const maxOriginStates = 64;
 const readMethods = new Set(["GET", "HEAD", "OPTIONS"]);
 type Counter = { count: number; clientNonce: string; until: number };
 type Learned = { challenge: DigestChallenge; counter: Counter };
-type ProfileState = { revision: string; nonces: Map<string, Counter>; learned?: Learned; observed?: Learned };
+type OriginState = { name: string; revision: string; nonces: Map<string, Counter>; learned?: Learned; observed?: Learned };
 type Authorization = NonNullable<ReturnType<typeof digestAuthorization>>;
 
 export function digestRequests(store: ReturnType<typeof settingsStore>, allowDestination: Parameters<typeof readHttp>[4]) {
-  const states = new Map<string, ProfileState>();
+  const states = new Map<string, OriginState>();
 
   function prune(revisions: Record<string, string>) {
-    for (const [name, state] of states) if (revisions[name] !== state.revision) states.delete(name);
+    for (const [key, { name, revision }] of states) if (revisions[name] !== revision) states.delete(key);
   }
 
   async function request(name: string, revision: string | undefined, profile: DigestProfile, endpoint: string,
@@ -28,14 +29,20 @@ export function digestRequests(store: ReturnType<typeof settingsStore>, allowDes
     if (!revision) return { response: "credential_unusable" as const, redaction };
     const start = monotonicNow();
     const expiresAt = start + options.timeoutMs;
-    const origin = profile.origin; // The caller has checked the endpoint's exact HTTPS origin.
+    const origin = new URL(endpoint).origin;
     const policy = { verifyTls: true, requireHttps: true, extraCaPath, expiresAt };
-    const previous = states.get(name);
-    const state = previous?.revision === revision ? previous : { revision, nonces: new Map<string, Counter>() };
-    states.set(name, state);
-    const active = () => states.get(name) === state;
+    const key = JSON.stringify([name, revision, origin]);
+    const isRead = readMethods.has(wire.method);
+    const previous = states.get(key);
+    if (!isRead && !previous) return { response: "digest_challenge_required" as const, redaction };
+    const state = previous ?? { name, revision, nonces: new Map<string, Counter>() };
+    // Bound the number of cached origins across all aliases and revisions.
+    states.delete(key);
+    states.set(key, state);
+    if (states.size > maxOriginStates) states.delete(states.keys().next().value!);
+    const active = () => states.get(key) === state;
     const inSpace = (challenge: DigestChallenge) => coversDigestTarget(challenge.spaces, wire.path);
-    const counterKey = (challenge: DigestChallenge) => JSON.stringify([origin, challenge.realm, challenge.nonce]);
+    const counterKey = (challenge: DigestChallenge) => JSON.stringify([challenge.realm, challenge.nonce]);
     const erase = () => { delete state.learned; };
     const clearObserved = () => { delete state.observed; };
     const rejectNonce = (selected: Learned) => {
@@ -81,7 +88,7 @@ export function digestRequests(store: ReturnType<typeof settingsStore>, allowDes
       return { response: { ...response, responseTimeMs: monotonicNow() - start }, redaction };
     }
 
-    if (!readMethods.has(wire.method)) {
+    if (!isRead) {
       const learned = state.learned;
       if (!learned || !inSpace(learned.challenge)) return { response: "digest_challenge_required" as const, redaction };
       const signed = sign(learned);

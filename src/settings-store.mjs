@@ -3,7 +3,7 @@ import { lstat, mkdir, readdir, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { atomicWrite, processExists, readOptional, removeOptional, syncDirectory, withLocalLock } from "./local-files.mjs";
-import { alias, defaultSettings, isOAuthProfile, settingsSchema } from "./local-settings.js";
+import { alias, defaultSettings, isOAuthProfile, persistedSettingsSchema, settingsSchema } from "./local-settings.js";
 
 const active = "settings.json";
 const prepared = ".settings-prepared";
@@ -16,6 +16,7 @@ const snapshotStamp = (n, raw) => createHash("sha256").update(`${n}\0`).update(r
 const revisionsSchema = z.record(alias, z.string().min(1).max(64));
 const revisionsLedger = z.strictObject({ fingerprint: z.string(), revisions: revisionsSchema });
 const journal = z.strictObject({ revision: z.number().int().min(1), settings: settingsSchema, revisions: revisionsSchema.optional() });
+const persistedJournal = journal.extend({ settings: persistedSettingsSchema });
 /** @typedef {{kind: "ok", settings: import('./local-settings.js').Settings, stamp: string, credentialRevisions: Record<string, string>}} Snapshot */
 /** @typedef {Snapshot | {kind: "missing" | "invalid" | "unavailable"}} ReadState */
 
@@ -99,7 +100,7 @@ export function settingsStore(directory, warn = () => {}) {
   async function inspect(n) {
     const raw = await readOptional(join(directory, active));
     if (raw === undefined) return { kind: "missing" };
-    const settings = decode(raw, settingsSchema);
+    const settings = decode(raw, persistedSettingsSchema);
     if (!settings) return { kind: "invalid" };
     const stamp = snapshotStamp(n, raw);
     const entries = revisionedProfiles(settings);
@@ -171,7 +172,7 @@ export function settingsStore(directory, warn = () => {}) {
           await migrateHistory(await historyLocation());
           const raw = await readOptional(join(directory, committed));
           if (raw !== undefined) {
-            const record = decode(raw, journal);
+            const record = decode(raw, persistedJournal);
             if (!record) throw new Error("Invalid commit record");
             await finishCommit(record);
           }
@@ -186,7 +187,7 @@ export function settingsStore(directory, warn = () => {}) {
             await readdir(history);
             for (let i = n; i > Math.max(0, n - retain); i--) {
               const saved = await readOptional(join(history, revisionFile(i)));
-              if (saved !== undefined && (replacement = decode(saved, settingsSchema))) break;
+              if (saved !== undefined && (replacement = decode(saved, persistedSettingsSchema))) break;
             }
           }
           await atomicWrite(directory, active, json(replacement ?? defaultSettings()));

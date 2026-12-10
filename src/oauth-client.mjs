@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readHttp } from "./http-read.mjs";
-import { matchesHttpsOrigin, utf8Base64 } from "./node-runtime.mjs";
+import { utf8Base64 } from "./node-runtime.mjs";
 import { listenForOAuthCallback } from "./oauth-loopback.mjs";
 
 const tokenBodyLimit = 64 * 1024;
@@ -154,11 +154,12 @@ export function oauthSessions(store, allowDestination, allowEndpoint) {
       const snapshot = await waitFor(store.read(), controller.signal);
       if (!active() || revisionAt(snapshot, name) !== revision) return;
       const profile = snapshot.settings.credentials[name];
-      const endpoint = snapshot.settings.endpoint;
-      if (profile.mode !== "oauthAuthorizationCode" || !endpoint || !matchesHttpsOrigin(endpoint, profile.origin) ||
-        !await waitFor(allowEndpoint(endpoint), controller.signal) || !active()) return;
-      const currentProfile = (current) => revisionAt(current, name) === revision &&
-        current.settings.endpoint && matchesHttpsOrigin(current.settings.endpoint, profile.origin);
+      const currentProfile = async (current, signal) => {
+        if (revisionAt(current, name) !== revision) return false;
+        const endpoint = current.settings.endpoint;
+        return !!endpoint && new URL(endpoint).protocol === "https:" && await waitFor(allowEndpoint(endpoint), signal);
+      };
+      if (profile.mode !== "oauthAuthorizationCode" || !await currentProfile(snapshot, controller.signal) || !active()) return;
       const state = randomBytes(32).toString("base64url");
       const verifier = randomBytes(32).toString("base64url");
       const url = browserUrl(profile, state, verifier);
@@ -167,11 +168,11 @@ export function oauthSessions(store, allowDestination, allowEndpoint) {
         try {
           if (code === undefined || !active()) return false;
           const current = await waitFor(store.read(), controller.signal);
-          if (!currentProfile(current) || !active()) return false;
+          if (!await currentProfile(current, controller.signal) || !active()) return false;
           const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(current.settings.timeoutMs)]);
           const token = await exchange(profile, { grant_type: "authorization_code", code,
             redirect_uri: profile.callbackUrl, code_verifier: verifier }, signal, allowDestination, current.settings.tlsExtraCaCerts);
-          if (!token || !currentProfile(await waitFor(store.read(), signal)) || !active() || !usable(token, true)) return false;
+          if (!token || !await currentProfile(await waitFor(store.read(), signal), signal) || !active() || !usable(token, true)) return false;
           const flight = entry.flight;
           entry.flight = undefined;
           flight?.controller.abort();
@@ -184,7 +185,7 @@ export function oauthSessions(store, allowDestination, allowEndpoint) {
           if (entry.attempt === attempt) entry.attempt = undefined;
         }
       });
-      navigable = ready && active() && currentProfile(await waitFor(store.read(), controller.signal)) && active();
+      navigable = ready && active() && await currentProfile(await waitFor(store.read(), controller.signal), controller.signal) && active();
       if (navigable) return url;
     } catch { /* A failed bind or stale profile must never redirect the browser. */ }
     finally { if (!navigable && entry.attempt === attempt) cancelAttempt(entry); }

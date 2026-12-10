@@ -16,15 +16,12 @@ const endpoint = z.string().max(8_192).transform((raw, ctx) => {
   ctx.addIssue({ code: "custom", message: "Expected an HTTP(S) URL without credentials, a query, or a fragment." });
   return z.NEVER;
 });
-const origin = z.string().max(8_192).regex(/^https:\/\/[^/?#@\\\s\u0000-\u001f\u007f]+\/?$/u)
-  .pipe(z.url({ protocol: /^https$/, normalize: true }))
-  .transform((url) => url.slice(0, -1));
 const headerName = z.string().min(1).max(256).refine((name) => isValidHttpHeader(name, ""));
 const secret = z.string().min(1).max(8_192).regex(/^[^\x00-\x1f\x7f]+$/u);
-const bearer = z.strictObject({ mode: z.literal("bearer"), origin });
-const basic = z.strictObject({ mode: z.literal("basic"), origin });
-const apiKey = z.strictObject({ mode: z.literal("apiKey"), origin, headerName });
-const digest = z.strictObject({ mode: z.literal("digest"), origin, allowLegacyMd5: z.boolean().default(false) });
+const bearer = z.strictObject({ mode: z.literal("bearer") });
+const basic = z.strictObject({ mode: z.literal("basic") });
+const apiKey = z.strictObject({ mode: z.literal("apiKey"), headerName });
+const digest = z.strictObject({ mode: z.literal("digest"), allowLegacyMd5: z.boolean().default(false) });
 // Fixed provider query parameters are allowed, but must not compete with
 // protocol parameters on either side of a token exchange.
 const oauthParameters = new Set(["grant_type", "client_id", "client_secret", "client_assertion",
@@ -35,7 +32,7 @@ const oauthUrl = z.string().max(8_192).regex(/^https:\/\/[^/?#@]+(?:[/?][^#]*)?$
   .pipe(z.url({ protocol: /^https$/, normalize: true }))
   .refine((url) => urlQueryKeys(url)?.every((key) => !oauthParameters.has(key.toLowerCase())) === true);
 const oauthFields = {
-  origin, tokenUrl: oauthUrl, clientId: secret,
+  tokenUrl: oauthUrl, clientId: secret,
   scope: z.string().max(8_192).regex(/^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/).optional(),
 };
 const clientCredentials = z.strictObject({
@@ -112,3 +109,17 @@ export const settingsSchema = ordinarySettings.extend({
 });
 export type Settings = z.infer<typeof settingsSchema>;
 export const defaultSettings = () => settingsSchema.parse({});
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+// Only use on persisted JSON. The panel and new writes use the strict schema.
+export const persistedSettingsSchema = z.preprocess((value) => {
+  if (!isRecord(value) || !isRecord(value.credentials)) return value;
+  const credentials = Object.fromEntries(Object.entries(value.credentials).map(([name, profile]) => {
+    if (!isRecord(profile) || !Object.hasOwn(profile, "origin")) return [name, profile];
+    const { origin: _legacyOrigin, ...current } = profile;
+    return [name, current];
+  }));
+  return { ...value, credentials };
+}, settingsSchema);

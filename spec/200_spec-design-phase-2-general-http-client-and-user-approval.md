@@ -23,7 +23,7 @@ Build on the first read to support general HTTP requests.
 
 ## Support common authentication
 
-[203 — HTTP authentication](203_spec-tool-http-authentication.md) preserves the No Auth default and lets `http_request` select a saved Bearer Token, Basic Auth, or header API key profile for its trusted HTTPS origin. [Phase 4 — Advanced HTTP authentication](400_spec-design-phase-4-advanced-http-authentication.md) covers OAuth 2.0, Digest Auth, and the conditional AWS SigV4 follow-up.
+[203 — HTTP authentication](203_spec-tool-http-authentication.md) preserves the No Auth default and lets `http_request` select a saved Bearer Token, Basic Auth, or header API key profile for the saved HTTPS endpoint. [Phase 7](700_spec-tool-phase-7-origin-agnostic-credential-profiles.md) removes the original per-profile origin binding. [Phase 4 — Advanced HTTP authentication](400_spec-design-phase-4-advanced-http-authentication.md) covers OAuth 2.0, Digest Auth, and the conditional AWS SigV4 follow-up.
 
 ## Exit criterion
 

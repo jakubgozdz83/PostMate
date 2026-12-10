@@ -64,37 +64,59 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 
 **Exit criterion:** Users can configure an endpoint, manage profiles, and update HTTP policies in the local browser. Saved changes apply without an MCP restart, and existing security boundaries remain in place.
 
-### Phase 6: OpenAPI Discovery 🧠
+### Phase 6: Active Credential Profiles 🔑
+*Let users and AI agents discover saved profiles and explicitly choose a default for one MCP instance without exposing credentials.*
+
+[Phase 6 specification](spec/600_spec-tool-phase-6-active-credential-profiles.md)
+
+- [x] Add `list_credential_profiles` and `set_active_credential_profile` on both supported MCP revisions, with an in-memory default that starts unset
+- [x] Apply the instance default and per-call overrides in `http_request`; verify isolation, restart, profile removal, and credential protection
+- [x] Document the request behavior in MCP discovery, the README, and the changelog
+
+**Exit criterion:** Each MCP instance can explicitly set or clear its own default without changing settings or another instance. Startup and restart leave it unset, the panel continues to manage saved profiles only, and existing credential and destination safeguards remain in place.
+
+### Phase 7: Origin-Agnostic Credential Profiles
+*Allow saved profiles to be reused after changing the API endpoint without binding them to a specific HTTPS origin.*
+
+[Phase 7 specification](spec/700_spec-tool-phase-7-origin-agnostic-credential-profiles.md)
+
+- [x] Remove the profile origin field and support legacy settings and recovery
+- [x] Remove the per-profile origin check; keep HTTPS mandatory and preserve OAuth and Digest safeguards
+- [ ] Finish [manual browser verification](spec/700_spec-tool-phase-7-origin-agnostic-credential-profiles.md#7-manual-browser-verification-pending) of both updated panels; automated panel coverage and documentation are in place
+
+**Exit criterion:** The same saved profile can be used with a different allowed HTTPS endpoint without editing the profile. Managed HTTP requests remain blocked, and a Digest write still requires an authenticated read at its own origin.
+
+### Phase 8: OpenAPI Discovery 🧠
 *Use API descriptions to discover operations and prepare requests, not to grant access.*
 
-[Phase 6 specification](spec/600_spec-tool-phase-6-openapi-discovery.md)
+[Phase 8 specification](spec/800_spec-tool-phase-8-openapi-discovery.md)
 
 - [ ] Import and validate local specs
 - [ ] Prepare payloads and parameters
-- [ ] Extend import after the local flow is working (follow-up; does not block Phase 7)
+- [ ] Extend import after the local flow is working (follow-up; does not block Phase 9)
 
-### Phase 7: Local-First Collections, Environments & Export 📂
+### Phase 9: Local-First Collections, Environments & Export 📂
 *Make API requests reusable without making project files a source of permissions or secrets.*
 
-[Phase 7 specification](spec/700_spec-data-phase-7-local-first-collections-environments-and-export.md)
+[Phase 9 specification](spec/900_spec-data-phase-9-local-first-collections-environments-and-export.md)
 
 - [ ] Add project-local collections and environments
 - [ ] Expose discoverable metadata
 - [ ] Export collections and requests
 - [ ] Add in-memory history and caching
 
-### Phase 8: Request Chaining, Assertions & Session State ⚡
+### Phase 10: Request Chaining, Assertions & Session State ⚡
 *Support multi-step API workflows without returning server-side session values to the model.*
 
-[Phase 8 specification](spec/800_spec-design-phase-8-request-chaining-assertions-and-session-state.md)
+[Phase 10 specification](spec/1000_spec-design-phase-10-request-chaining-assertions-and-session-state.md)
 
 - [ ] Add response assertions
 - [ ] Chain requests with scoped state
 - [ ] Keep cookie-based sessions across tool calls
 
-### Phase 9: GraphQL Support
+### Phase 11: GraphQL Support
 *Build on the HTTP client to support GraphQL.*
 
-[Phase 9 specification](spec/900_spec-tool-phase-9-graphql-support.md)
+[Phase 11 specification](spec/1100_spec-tool-phase-11-graphql-support.md)
 
 - [ ] Support queries, mutations, and schema introspection

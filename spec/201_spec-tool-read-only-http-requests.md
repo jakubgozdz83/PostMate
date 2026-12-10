@@ -13,6 +13,8 @@ date_created: 2026-12-01
 
 [400 — Advanced HTTP Authentication](400_spec-design-phase-4-advanced-http-authentication.md#digest-auth) adds one exception to REQ-003: a Digest read may send one authenticated follow-up to a usable `401` challenge. Writes are never retried.
 
+[Phase 7](700_spec-tool-phase-7-origin-agnostic-credential-profiles.md) lets a selected credential profile use the currently saved HTTPS endpoint without an origin match. It does not change the request schema or give callers control over the destination.
+
 ## 1. Purpose & scope
 
 This specification covers the entire **Build and inspect requests** item in Phase 2: `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, and `DELETE`, plus query parameters, non-secret custom request headers, request bodies, and structured responses. Reuse the prototype's HTTP behavior where applicable without changing `prototype_http_get` or its configuration. Credential loading and destination selection are out of scope.
@@ -63,7 +65,7 @@ Advertise a strict input object and validate calls without coercion or partial o
 | Field | Contract |
 | --- | --- |
 | `method` | Exactly `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, or `DELETE`, in uppercase. |
-| `credentialAlias` | Non-secret alias of a saved profile. Omit for No Auth. See [203](203_spec-tool-http-authentication.md) for validation and response rules. |
+| `credentialAlias` | Non-secret alias of a saved profile for this call. Omit to use this MCP instance's active alias if set, or pass `null` for No Auth. See [203](203_spec-tool-http-authentication.md) for authentication safeguards and [Phase 6](600_spec-tool-phase-6-active-credential-profiles.md#43-http-credential-selection) for selection rules. |
 | `query` | Array of two-element `[name, value]` string pairs. Preserve the serialized query of the validated startup URL exactly. Append the new pairs in order, using `application/x-www-form-urlencoded` encoding only for those pairs. Do not decode or re-encode the existing query. If `query` is omitted or empty, send the startup URL unchanged. |
 | `headers` | Object mapping HTTP field names to string values. When omitted or empty, send no custom headers. Apply REQ-004 and the body-specific `Content-Type` rules below. |
 | `body` | A strict object selected by `type`. Allowed only for `POST`, `PUT`, and `PATCH`. When omitted, send no body and add no default `Content-Type`. |

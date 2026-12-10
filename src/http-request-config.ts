@@ -25,7 +25,7 @@ const body = z.discriminatedUnion("type", [
 
 export const httpRequestSchema = z.strictObject({
   method: z.enum(methods),
-  credentialAlias: alias.describe("Optional non-secret alias of a saved credential for the configured HTTPS origin. Omit to send no managed credential.").optional(),
+  credentialAlias: alias.nullable().describe("Non-secret saved profile alias for this call only. Omit to use this MCP instance's active profile if set, or pass null to send no managed credential.").optional(),
   query: pairs.describe("Query pairs appended to the configured URL in order.").optional(),
   headers: requestHeaders.optional(),
   body: body.describe("Optional request body, only for POST, PUT and PATCH.").optional(),

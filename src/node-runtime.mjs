@@ -58,15 +58,6 @@ export function parseReadEndpoint(input) {
   return URL.parse(input)?.href;
 }
 
-/**
- * @param {string} endpoint
- * @param {string} origin
- */
-export function matchesHttpsOrigin(endpoint, origin) {
-  const url = new URL(endpoint);
-  return url.protocol === "https:" && url.origin === origin;
-}
-
 /** @param {URL} url A parsed URL. Node socket APIs expect IPv6 addresses without brackets. */
 export function socketHostname(url) {
   const host = url.hostname;

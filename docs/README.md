@@ -1,6 +1,6 @@
 # PostMate documentation
 
-This directory describes PostMate **as implemented**. PostMate runs as a local Model Context Protocol (MCP) server with `http_request` for a user-configured API and `settings` for the local settings link. Changes saved in the panel apply to new calls without restarting MCP. `http_request` can select a saved credential by alias for its trusted HTTPS origin: Bearer, Basic, header API key, Digest, or OAuth 2.0 (Client Credentials, Authorization Code, or opt-in legacy Password Credentials).
+This directory describes PostMate **as implemented**. PostMate runs as a local Model Context Protocol (MCP) server with `http_request` for a user-configured API, `settings` for the local settings link, and tools to list credential profiles and choose an instance-local default. Changes saved in the panel apply to new calls without restarting MCP. A selected Bearer, Basic, header API key, Digest, or OAuth 2.0 profile can be used with the currently saved HTTPS endpoint without a per-profile origin restriction. Review the destination before changing it.
 
 | Document | What it covers |
 | --- | --- |
@@ -11,7 +11,7 @@ See the [project README](../README.md) for setup, [private CA certificates and l
 
 ## Features and planned work
 
-Read and write methods, request formats, and the input buffer are described in the [`http_request` contract](../spec/201_spec-tool-read-only-http-requests.md). The [authentication specification](../spec/203_spec-tool-http-authentication.md) covers alias selection, pre-send checks, and literal response redaction. The [advanced authentication specification](../spec/400_spec-design-phase-4-advanced-http-authentication.md) covers OAuth and Digest. See the [roadmap](../ROADMAP.md) for upcoming work.
+Read and write methods, request formats, and the input buffer are described in the [`http_request` contract](../spec/201_spec-tool-read-only-http-requests.md). The [authentication specification](../spec/203_spec-tool-http-authentication.md) covers pre-send checks and literal response redaction. The [advanced authentication specification](../spec/400_spec-design-phase-4-advanced-http-authentication.md) covers OAuth and Digest. The [active profiles specification](../spec/600_spec-tool-phase-6-active-credential-profiles.md) defines instance-local selection and per-call overrides. [Phase 7](../spec/700_spec-tool-phase-7-origin-agnostic-credential-profiles.md) covers endpoint changes and legacy profile compatibility. See the [roadmap](../ROADMAP.md) for upcoming work.
 
 ## Keeping the documentation current
 

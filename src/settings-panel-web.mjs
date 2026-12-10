@@ -130,7 +130,7 @@ const profilePath = "/credential-profiles";
 const profileRoutes = new Map(["state", "review", "save"].map((action) => [`${profilePath}/${action}`, action]));
 
 function publicMetadata(profile) {
-  const common = { mode: profile.mode, origin: profile.origin };
+  const common = { mode: profile.mode };
   if (profile.mode === "apiKey") return { ...common, headerName: profile.headerName };
   if (profile.mode === "digest") return { ...common, allowLegacyMd5: profile.allowLegacyMd5 };
   if (!grantByMode.has(profile.mode)) return common;
@@ -161,15 +161,14 @@ function parseProfileMetadata(params, settings, name) {
   const parsed = credentialMetadata.safeParse(input);
   if (!parsed.success) {
     const candidate = parsed.error.issues[0]?.path[0];
-    const hints = { origin: "Enter an HTTPS origin without login information, a path, a query or a fragment.",
-      authorizationUrl: "Enter the provider's HTTPS authorization URL without login information or reserved OAuth parameters.",
+    const hints = { authorizationUrl: "Enter the provider's HTTPS authorization URL without login information or reserved OAuth parameters.",
       tokenUrl: "Enter the provider's HTTPS token URL without login information or reserved OAuth parameters.",
       callbackUrl: "Enter the registered HTTP loopback callback URL with an explicit port and path.",
       clientId: "Enter the client ID registered with the provider.", headerName: "Enter a valid API key header name.",
       scope: "Enter space-separated OAuth scopes or leave Scope blank.", stateContext: "Enter optional local context without control characters.",
       clientAuth: "Choose an available token endpoint client authentication method.", mode: "Choose an available authentication mode." };
     return Object.hasOwn(hints, candidate) ? { error: hints[candidate], field: candidate } :
-      { error: "Invalid credential metadata. Check the HTTPS origin and authentication fields." };
+      { error: "Invalid credential metadata. Check the fields for the selected authentication mode." };
   }
   if (!distinctOAuthCallbacks([...Object.entries(settings.credentials).filter(([key]) => key !== name).map(([, profile]) => profile), parsed.data])) {
     return { error: "Distinct authorization servers must use distinct callback URLs.", field: "callbackUrl" };
@@ -198,11 +197,11 @@ function availableSessionActions(status) {
 function profileSummary(profile) {
   const grant = grants.get(grantByMode.get(profile.mode));
   const mode = grant ? `OAuth 2.0 — ${grant.label}` : modeLabels.get(profile.mode);
-  return `${mode} at ${profile.origin}${profile.mode === "apiKey" ? `, header ${profile.headerName}` : ""}`;
+  return `${mode}${profile.mode === "apiKey" ? `, header ${profile.headerName}` : ""}`;
 }
 
 function credentialForm(res, mode, ticket, selectedGrant) {
-  if (mode === "none") return page(res, 200, "<p>No Auth applies when a call does not include a credential alias. There is no profile to save.</p>");
+  if (mode === "none") return page(res, 200, "<p>Pass <code>null</code> as <code>credentialAlias</code> to use No Auth for one request. Omitting the alias uses the calling MCP instance's active profile, if set. There is no profile to save for No Auth.</p>");
   if (!modeLabels.has(mode)) return page(res, 400, "Invalid authentication mode.");
   if (mode === "oauth" && selectedGrant === null) return page(res, 200, "<h2>OAuth 2.0</h2>" + form("credential",
     hidden("ticket", ticket) + hidden("mode", mode) + '<p><label>Grant Type <select name="grant">' +
@@ -227,7 +226,7 @@ function credentialForm(res, mode, ticket, selectedGrant) {
   return page(res, 200, `<h2>${modeLabels.get(mode)}${grant ? ` — ${grant.label}` : ""}</h2>` + form("confirm",
     hidden("ticket", ticket) + hidden("kind", "credential") + hidden("mode", grant?.mode ?? mode) +
     (grant ? hidden("grant", selectedGrant) : "") +
-    field("Alias (enter an existing alias to replace it)", "alias") + field("Trusted HTTPS origin", "origin") + fields,
+    field("Alias (enter an existing alias to replace it)", "alias") + fields,
     "Review credential change"));
 }
 
@@ -519,8 +518,12 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
         if (!proposed.success) return page(res, 400, "Invalid settings. Check the endpoint, limits, and header names.");
         if (!(await destinationAllowed(proposed.data.endpoint))) return page(res, 400, "The API endpoint cannot be the PostMate settings panel. Set a different API endpoint.");
         const ticket = issue({ step: "save", stamp, kind, ordinary: proposed.data });
+        const warning = proposed.data.endpoint !== settings.endpoint && proposed.data.endpoint?.startsWith("https:") ?
+          "<p><strong>Future requests can send a managed credential or access token to this HTTPS endpoint, even when the caller omits the alias and its MCP instance has an active profile.</strong> " +
+          "Certificate verification checks the server’s identity, not whether it should receive your credential. Review the destination before saving. " +
+          "Pass <code>credentialAlias: null</code> for one call without managed credentials, or clear the active profile for calls that omit the alias.</p>" : "";
         return page(res, 200, `<h2>Previous settings</h2><pre>${escape(safeSummary(settings))}</pre>` +
-          `<h2>Proposed settings</h2><pre>${escape(safeSummary(proposed.data))}</pre>` + confirm(ticket));
+          `<h2>Proposed settings</h2><pre>${escape(safeSummary(proposed.data))}</pre>` + warning + confirm(ticket));
       }
       if (!alias.safeParse(name).success || !["credential", "remove"].includes(kind)) return page(res, 400, "Invalid credential alias or action.");
       if (kind === "remove") {
@@ -558,7 +561,7 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
           return page(res, 409, `A sign-in is already pending. <a href="${profilePath}">Return to Credential Profiles</a>.`);
         }
         const location = await oauth.beginSignIn(action.name, revision);
-        if (!location) return page(res, 409, "Could not start sign-in. Check the saved API origin and that the callback address and port are available.");
+        if (!location) return page(res, 409, "Could not start sign-in. Check that the saved API endpoint uses HTTPS and that the callback address and port are available.");
         if (action.profiles) return page(res, 200,
           `<p><a rel="noreferrer" href="${escape(location)}">Continue to authorization provider</a></p>` +
           `<p>After signing in, return to the original tab and refresh the session status, or <a href="${profilePath}">open Credential Profiles here</a>.</p>`);

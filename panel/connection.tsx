@@ -44,6 +44,11 @@ function Connection() {
             <div><dt>Currently saved</dt><dd>{display(c.review.previous)}</dd></div>
             <div className="pm-proposed"><dt>After saving</dt><dd>{display(c.review.proposed)}</dd></div>
           </dl>
+          {c.review.proposed?.startsWith("https:") && <p className="pm-warning">
+            Future requests can send a managed credential or access token to this HTTPS endpoint, even when the caller omits the alias and its MCP instance has an active profile.
+            Certificate verification checks the server’s identity, not whether it should receive your credential. Review the destination before saving.
+            Pass <code>credentialAlias: null</code> for one call without managed credentials, or clear the active profile for calls that omit the alias.
+          </p>}
           <p className="pm-muted">This applies to new calls in every MCP instance using this installation, including writes. Recovery can restore earlier settings.</p>
           <div className="pm-actions">
             <button type="button" onClick={() => void c.save()} disabled={!!c.busy || c.issue?.reload}>

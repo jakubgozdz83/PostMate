@@ -28,6 +28,7 @@ import { settingsSchema } from "../dist/local-settings.js";
 import { oauthSessions } from "../dist/oauth-client.mjs";
 import { readHttp } from "../dist/http-read.mjs";
 import { panelDestinationGuard, reservePanel } from "../dist/panel-registry.mjs";
+import { registerHttpHandlers } from "../dist/read-tool.js";
 import { settingsStore } from "../dist/settings-store.mjs";
 import { localhostCertificate } from "./localhost-certificate.mjs";
 
@@ -81,6 +82,9 @@ function launchPostMate({ env = {}, cwd, entrypoint = entry, envFile, beforeClea
 const retiredTool = "prototype_http_get";
 const httpToolName = "http_request";
 const linkToolName = "settings";
+const listProfilesToolName = "list_credential_profiles";
+const selectProfileToolName = "set_active_credential_profile";
+const discoveredToolNames = [httpToolName, linkToolName, listProfilesToolName, selectProfileToolName];
 const limitTime = { timeout: 10_000 };
 const modernMeta = {
   "io.modelcontextprotocol/protocolVersion": modernProtocolVersion,
@@ -311,7 +315,7 @@ test("history retains five commits, never uses an older cleanup leftover, and do
   const store = settingsStore(build.storage, (message) => warnings.push(message));
   const history = historyPath(build);
   const snapshot = (n) => ({ endpoint: `https://example.test/save-${n}`, httpBodyLimitBytes: n,
-    credentials: { sample: { mode: "bearer", origin: "https://example.test", token: `synthetic-${n}` } },
+    credentials: { sample: { mode: "bearer", token: `synthetic-${n}` } },
   });
   for (let n = 1; n <= 5; n++) {
     assert.equal(await store.save((await store.recover()).stamp, snapshot(n)), "saved");
@@ -402,6 +406,43 @@ test("prepared saves are ignored; committed saves replay together after an inter
   assert.equal(replayed.settings.httpBodyLimitBytes, 30);
   assert.equal(await readFile(settingsPath(build), "utf8"), await readFile(historyPath(build, "2.json"), "utf8"));
   assert.equal(await store.save(initial.stamp, {}), "stale");
+});
+
+test("legacy credential origins are normalized only on persistence reads and recovery", limitTime, async (t) => {
+  const build = await isolatedBuild(t);
+  const store = settingsStore(build.storage);
+  const initial = await store.recover();
+  const service = { mode: "oauthAuthorizationCode", authorizationUrl: "https://provider.example.test/authorize",
+    tokenUrl: "https://provider.example.test/token?tenant=fixture", callbackUrl: "http://127.0.0.1:8765/callback",
+    clientId: "fixture-client", clientAuth: "client_secret_post", clientSecret: "synthetic-client-secret" };
+  const current = settingsSchema.parse({ endpoint: "https://api.example.test/", credentials: { service } });
+  const legacy = { ...current, credentials: { service: { ...service, origin: "https://old.example.test" } } };
+  const raw = JSON.stringify(legacy);
+  assert.equal(await store.save(initial.stamp, legacy), "invalid");
+  await writeFile(settingsPath(build), raw);
+  const loaded = await store.recover();
+  assert.deepEqual(loaded.settings, current);
+  assert.equal(await readFile(settingsPath(build), "utf8") === raw, true);
+  const revision = loaded.credentialRevisions.service;
+  assert.ok(revision);
+  assert.equal(await store.save(loaded.stamp, loaded.settings), "saved");
+  assert.equal((await store.read()).credentialRevisions.service, revision);
+  assert.deepEqual(JSON.parse(await readFile(settingsPath(build), "utf8")), current);
+
+  // An unrelated invalid profile field still invalidates the active file.
+  await writeFile(settingsPath(build), JSON.stringify({ ...legacy, credentials: { service: { ...legacy.credentials.service, extra: true } } }));
+  assert.equal((await store.read()).kind, "invalid");
+  await writeFile(historyPath(build, "1.json"), raw);
+  assert.deepEqual((await store.recover()).settings, current);
+  assert.deepEqual(JSON.parse(await readFile(settingsPath(build), "utf8")), current);
+  assert.equal(await readFile(historyPath(build, "1.json"), "utf8") === raw, true);
+
+  await writeFile(join(build.storage, ".settings-committed"), JSON.stringify({ revision: 2, settings: legacy, revisions: { service: "fixture-revision" } }));
+  const replayed = await store.recover();
+  assert.deepEqual(replayed.settings, current);
+  assert.equal(replayed.credentialRevisions.service, "fixture-revision");
+  assert.deepEqual(JSON.parse(await readFile(historyPath(build, "2.json"), "utf8")), current);
+  assert.deepEqual(JSON.parse(await readFile(settingsPath(build), "utf8")), current);
 });
 
 test("a timed-out local lock contender removes its ticket and leaves the holder in place", limitTime, async (t) => {
@@ -527,7 +568,8 @@ for (const stopping of [false, true]) {
     assert.equal((await fetch(url)).status, 503);
     client.sendCall(100, {}, linkToolName);
     client.sendCall(101, {}, linkToolName);
-    assert.equal((await client.request("tools/list")).result.tools.length, 2, "Link calls must wait while MCP stays responsive");
+    assert.deepEqual((await client.request("tools/list")).result.tools.map(({ name }) => name), discoveredToolNames,
+      "Link calls must wait while MCP stays responsive");
     if (stopping) {
       assert.equal(await client.finish(), ""); // No late link or signal-based termination.
       assert.deepEqual(await readdir(registryPath(build)), []);
@@ -573,7 +615,10 @@ test("the local panel serves browser-ready Connection, HTTP Policies, Credential
   assert.equal(script.status, 200);
   assert.match(script.headers.get("content-type"), /^text\/javascript/);
   const mountIds = [];
-  runInNewContext(await script.text(), { document: { getElementById(id) { mountIds.push(id); return null; } } }, { timeout: 1_000 });
+  const bundle = await script.text();
+  assert.match(bundle, /Future requests can send a managed credential or access token to this HTTPS endpoint/);
+  assert.doesNotMatch(bundle, /Trusted HTTPS origin/);
+  runInNewContext(bundle, { document: { getElementById(id) { mountIds.push(id); return null; } } }, { timeout: 1_000 });
   assert.deepEqual(mountIds, ["connection-root"], "The bundle starts without Node globals");
   assert.equal(style.status, 200);
   assert.match(style.headers.get("content-type"), /^text\/css/);
@@ -621,7 +666,7 @@ test("Credential Profiles reviews add, replace and remove with protected reveal 
   const history = await readdir(historyPath(build));
   const state = await profilesState(panel);
   assert.deepEqual(state.profiles, []);
-  const fields = { alias: "service", mode: "apiKey", origin: api.url, headerName: "X-Fixture-Key" };
+  const fields = { alias: "service", mode: "apiKey", headerName: "X-Fixture-Key" };
   const firstValue = "fixture-profile-first";
   const nextValue = "fixture-profile-next";
   const add = { ...fields, kind: "add", ticket: state.ticket };
@@ -630,13 +675,17 @@ test("Credential Profiles reviews add, replace and remove with protected reveal 
   const invalid = await postForm(panel, reviewPath, { ...add, origin: `https://${firstValue}@example.test` });
   assert.equal(invalid.status, 400);
   const issue = await invalid.json();
-  assert.equal(issue.field, "origin");
+  assert.equal(issue.field, undefined);
   assert.equal(issue.error.includes(firstValue), false);
-  assert.equal((await postForm(panel, reviewPath, { ...add, value: firstValue })).status, 400);
+  for (const field of ["username", "password", "value"]) {
+    const rejected = await postForm(panel, reviewPath, { ...add, [field]: firstValue });
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.text()).includes(firstValue), false);
+  }
   assert.equal((await saveProfile(panel, { ticket: state.ticket, value: firstValue })).status, 409);
   const proposed = await reviewProfile(panel, add, state.ticket);
   const other = await reviewProfile(standalone, { ...fields, kind: "add" });
-  assert.deepEqual(proposed.proposed, { mode: fields.mode, origin: fields.origin, headerName: fields.headerName });
+  assert.deepEqual(proposed.proposed, { mode: fields.mode, headerName: fields.headerName });
   assert.equal(proposed.previous, null);
   assert.equal(await readFile(settingsPath(build), "utf8") === before, true);
   assert.deepEqual(await readdir(historyPath(build)), history);
@@ -660,13 +709,13 @@ test("Credential Profiles reviews add, replace and remove with protected reveal 
   }
 
   const legacy = await postForm(standalone, reviewPath, { kind: "add", alias: "legacy", ticket: stored.ticket,
-    mode: "oauthPasswordCredentials", grant: "password", origin: api.url, clientId: "legacy-fixture", tokenUrl: `${api.url}/token` });
+    mode: "oauthPasswordCredentials", grant: "password", clientId: "legacy-fixture", tokenUrl: `${api.url}/token` });
   assert.equal(legacy.status, 400);
   assert.equal((await legacy.json()).field, "legacyOptIn");
-  const digest = { kind: "edit", alias: fields.alias, mode: "digest", origin: api.url, allowLegacyMd5: "true" };
+  const digest = { kind: "edit", alias: fields.alias, mode: "digest", allowLegacyMd5: "true" };
   const checked = await reviewProfile(standalone, digest, stored.ticket);
   assert.deepEqual(checked.previous, proposed.proposed);
-  assert.deepEqual(checked.proposed, { mode: "digest", origin: api.url, allowLegacyMd5: true });
+  assert.deepEqual(checked.proposed, { mode: "digest", allowLegacyMd5: true });
   assert.equal(JSON.stringify(checked).includes(firstValue), false);
   const afterAdd = await readdir(historyPath(build));
   assert.equal((await saveProfile(standalone, { ticket: checked.ticket })).status, 400);
@@ -675,7 +724,7 @@ test("Credential Profiles reviews add, replace and remove with protected reveal 
   const call = { method: "GET", credentialAlias: fields.alias };
   assert.equal(readResult(await client.call(call)).body, "ok");
   assert.equal(received[0] === firstValue, true);
-  const edit = await reviewProfile(standalone, { kind: "edit", alias: fields.alias, mode: "bearer", origin: api.url }, stored.ticket);
+  const edit = await reviewProfile(standalone, { kind: "edit", alias: fields.alias, mode: "bearer" }, stored.ticket);
   assert.equal((await saveProfile(standalone, { ticket: edit.ticket, value: nextValue })).status, 200);
   assert.equal(api.requests.length, 1);
   const current = readResult(await client.call(call));
@@ -960,7 +1009,11 @@ test("standalone panel protects confirmed credential changes and reveals only th
   assert.equal((await review(url, ordinaryForm({ endpoint: url }))).status, 400);
   assert.equal((await review(url, ordinaryForm({ endpoint: `http://localhost:${new URL(url).port}/api` }))).status, 400);
   const fixtureKey = "synthetic-key-<em>";
-  const metadata = { kind: "credential", alias: "sample", mode: "apiKey", origin: "https://example.test", headerName: "X-Sample" };
+  const metadata = { kind: "credential", alias: "sample", mode: "apiKey", headerName: "X-Sample" };
+  const classicForm = await postForm(url, "credential", { ticket: await formTicket(await fetch(new URL("classic", url))), mode: "apiKey" });
+  assert.equal(classicForm.status, 200);
+  assert.doesNotMatch(await classicForm.text(), /Trusted HTTPS origin|name="origin"/);
+  assert.equal((await review(url, { ...metadata, origin: "https://example.test" })).status, 400);
   const confirmation = await review(url, metadata);
   assert.match(await confirmation.clone().text(), /stored in plaintext/);
   const ticket = await formTicket(confirmation);
@@ -982,13 +1035,12 @@ test("standalone panel protects confirmed credential changes and reveals only th
   assert.equal(await readFile(settingsPath(build), "utf8"), beforeReveal);
   assert.equal((await fetch(new URL("settings.json", url))).status, 404);
   assert.equal((await fetch(new URL("settings-history/1.json", url))).status, 404);
-  for (const changed of [{ ...metadata, origin: "https://new.example.test" }, { ...metadata, headerName: "X-New" },
-    { kind: "credential", alias: "sample", origin: metadata.origin, mode: "bearer" }]) {
+  for (const changed of [{ ...metadata, headerName: "X-New" }, { kind: "credential", alias: "sample", mode: "bearer" }]) {
     const prior = await formTicket(await review(url, changed));
     assert.equal((await postForm(url, "save", { ticket: prior })).status, 400);
   }
   assert.equal((await review(url, { ...metadata, mode: "basic" })).status, 400);
-  const replacement = await formTicket(await review(url, { kind: "credential", alias: "sample", origin: metadata.origin, mode: "basic" }));
+  const replacement = await formTicket(await review(url, { kind: "credential", alias: "sample", mode: "basic" }));
   assert.equal((await postForm(url, "save", { ticket: replacement, username: "test-user", value: "test-password" })).status, 200);
   const cleared = await formTicket(await review(url, { kind: "remove", alias: "sample" }));
   assert.equal((await postForm(url, "save", { ticket: cleared })).status, 200);
@@ -1135,8 +1187,8 @@ test("standalone expiry closes only its own listener", limitTime, async (t) => {
   assert.equal(await client.finish(), "");
 });
 
-const oauthProfile = (origin, tokenUrl, options = {}) => ({
-  mode: "oauthClientCredentials", origin, tokenUrl, clientId: "client: synthetic",
+const oauthProfile = (tokenUrl, options = {}) => ({
+  mode: "oauthClientCredentials", tokenUrl, clientId: "client: synthetic",
   clientSecret: "secret +synthetic&value", scope: "read write", ...options,
 });
 const oauthCall = { credentialAlias: "service" };
@@ -1146,8 +1198,8 @@ const tokenJson = (res, fields = {}) => {
   res.end(JSON.stringify({ token_type: "bEaReR", access_token: fixtureAccess, expires_in: 300, ...fields }));
 };
 
-const legacyPasswordProfile = (origin, tokenUrl) => ({
-  mode: "oauthPasswordCredentials", origin, tokenUrl, clientId: "fixture-client:password-grant", legacyOptIn: true,
+const legacyPasswordProfile = (tokenUrl) => ({
+  mode: "oauthPasswordCredentials", tokenUrl, clientId: "fixture-client:password-grant", legacyOptIn: true,
   username: "fixture-legacy-user", password: "fixture pass+&",
 });
 
@@ -1183,7 +1235,7 @@ test("OAuth Password Credentials requires explicit per-profile consent and sends
   assert.match(optionsHtml, /RFC 9700/);
   assert.doesNotMatch(optionsHtml, /Callback URL|Authorization URL|Use PKCE/);
 
-  const { username, password, legacyOptIn, ...profile } = legacyPasswordProfile(api.url, `${provider.url}/token?tenant=sample%2fteam`);
+  const { username, password, legacyOptIn, ...profile } = legacyPasswordProfile(`${provider.url}/token?tenant=sample%2fteam`);
   const savedProfile = { ...profile, username, password };
   for (const optIn of [undefined, false, "true"]) {
     assert.equal(settingsSchema.safeParse({ credentials: { service: { ...savedProfile, legacyOptIn: optIn } } }).success, false);
@@ -1212,12 +1264,6 @@ test("OAuth Password Credentials requires explicit per-profile consent and sends
   const revealed = await (await postForm(panel, "reveal", { alias: "service" })).text();
   assert.ok(revealed.includes(username) && revealed.includes("fixture pass+&amp;"));
   assertAbsentResponse(readResult(await modern.call({ ...oauthCall, headers: { Authorization: "fixture-conflict" } }), "credential_header_conflict"));
-  await writeSettings(build, { ...JSON.parse(await readFile(settingsPath(build), "utf8")), endpoint: provider.url });
-  assertAbsentResponse(readResult(await modern.call(oauthCall), "credential_origin_mismatch"));
-  assert.equal(provider.connections(), 0);
-  assert.equal(api.connections(), 0);
-  await saveOrdinary(panel, { endpoint: api.url, allowedResponseHeaders: "x-public" });
-
   for (const client of [modern, modern, legacy]) {
     const call = readResult(await client.call(oauthCall));
     assert.equal(call.body, "[REDACTED] [REDACTED] [REDACTED] [REDACTED]");
@@ -1228,6 +1274,11 @@ test("OAuth Password Credentials requires explicit per-profile consent and sends
   assert.deepEqual(accesses, Array(2).fill({ auth: undefined, type: "application/x-www-form-urlencoded",
     fields: { grant_type: "password", username, password, scope: "read", client_id: profile.clientId } }));
   assert.deepEqual(apiHeaders.map((headers) => headers.authorization), Array(3).fill(`Bearer ${fixtureAccess}`));
+  const secondApi = await fixture(t, (req, res) => res.end(req.headers.authorization), tls);
+  await saveOrdinary(panel, { endpoint: secondApi.url });
+  assert.equal(readResult(await modern.call(oauthCall)).body, "[REDACTED]");
+  assert.deepEqual(secondApi.requests, [["GET", "/"]]);
+  assert.equal(provider.requests.length, 2, "a resource origin change does not cause a token exchange");
   assert.equal((await readFile(settingsPath(build), "utf8")).includes(fixtureAccess), false);
   for (const entry of await readdir(historyPath(build))) {
     const contents = await readFile(historyPath(build, entry), "utf8");
@@ -1372,7 +1423,7 @@ test("Digest panel profiles gate writes on process-local, scoped challenges and 
   const panel = await panelUrl(modern);
   const labelPage = await postForm(panel, "credential", { ticket: await formTicket(await fetch(panel)), mode: "digest" });
   assert.match(await labelPage.text(), /Digest Auth.*Allow legacy MD5 algorithms/s);
-  const metadata = { kind: "credential", mode: "digest", alias: digestAlias.credentialAlias, origin: api.url };
+  const metadata = { kind: "credential", mode: "digest", alias: digestAlias.credentialAlias };
   assert.equal((await review(panel, { ...metadata, allowLegacyMd5: "false" })).status, 400);
   const saveProfile = async () => {
     const confirm = await review(panel, metadata);
@@ -1435,7 +1486,7 @@ test("Digest verifies TLS despite the launch exception and does not follow redir
   assert.equal(readResult(await trusted.call(digestAlias)).code, 302);
   assert.equal(other.connections(), 0);
   await writeSettings(build, { ...settings, endpoint: api.url.replace("https:", "http:") });
-  assertAbsentResponse(readResult(await trusted.call(digestAlias), "credential_origin_mismatch"));
+  assertAbsentResponse(readResult(await trusted.call(digestAlias), "credential_https_required"));
   assert.equal(api.requests.length, 1);
   assert.doesNotMatch(await untrusted.finish(), /fixture-digest-/);
   assert.doesNotMatch(await trusted.finish(), /fixture-digest-/);
@@ -1461,7 +1512,7 @@ test("OAuth Password Credentials uses only the selected client authentication an
   const api = await fixture(t, (_req, res) => res.writeHead(401).end("fixture-resource-denial"), tls);
   const build = await isolatedBuild(t);
   const settings = { endpoint: api.url, credentials: { service: {
-    ...legacyPasswordProfile(api.url, `${provider.url}/token`), clientSecret: "fixture client+&",
+    ...legacyPasswordProfile(`${provider.url}/token`), clientSecret: "fixture client+&",
   } } };
   const { username, password, clientId, clientSecret } = settings.credentials.service;
   const rawGrant = { grant_type: "password", username, password };
@@ -1490,7 +1541,7 @@ test("OAuth Password Credentials uses only the selected client authentication an
   assert.equal(api.requests.length, 2);
 
   const untrustedApi = await fixture(t, (_req, res) => res.end(), localhostCertificate());
-  await writeSettings(build, { endpoint: untrustedApi.url, credentials: { service: { ...settings.credentials.service, origin: untrustedApi.url } } });
+  await writeSettings(build, { ...settings, endpoint: untrustedApi.url });
   assertAbsentResponse(readResult(await client.call(oauthCall), "tls_certificate_untrusted"));
   assert.equal(untrustedApi.requests.length, 0);
   assert.equal((await client.finish()).includes(clientSecret), false);
@@ -1533,7 +1584,7 @@ test("OAuth Client Credentials uses confirmed profiles, independently in both MC
   assert.doesNotMatch(html, /Callback URL|Authorization URL|Username|API key only/);
   assert.match(await (await postForm(panel, "credential", { ticket, mode: "none" })).text(), /no profile to save/);
 
-  const { clientSecret, ...profile } = oauthProfile(api.url, `${provider.url}/token?audience=a%2fb&vendor=2`);
+  const { clientSecret, ...profile } = oauthProfile(`${provider.url}/token?audience=a%2fb&vendor=2`);
   const metadata = { ...profile, kind: "credential", alias: "service", grant: "client_credentials" };
   for (const tokenUrl of [`${panel}token`, `${provider.url}/token#`, `${provider.url}/token?%67rant_type=other`,
     provider.url.replace("https://", "https://a@"), "https://[::1", "https://example.test:badport/token"]) {
@@ -1568,9 +1619,11 @@ test("OAuth Client Credentials uses confirmed profiles, independently in both MC
     type: "application/x-www-form-urlencoded", input: { grant_type: "client_credentials", scope: "read write" } });
   assert.deepEqual(seen, Array(4).fill(`Bearer ${fixtureAccess}`));
 
-  await saveOrdinary(panel, { endpoint: api.url, timeoutMs: "5000" });
-  readResult(await modern.call(oauthCall));
-  assert.equal(tokenRequests.length, 2, "an ordinary settings save does not replace the profile");
+  const otherApi = await fixture(t, (req, res) => res.end(req.headers.authorization), tls);
+  await saveOrdinary(panel, { endpoint: otherApi.url, timeoutMs: "5000" });
+  assert.equal(readResult(await modern.call(oauthCall)).body, "[REDACTED]");
+  assert.deepEqual(otherApi.requests, [["GET", "/"]]);
+  assert.equal(tokenRequests.length, 2, "changing resource origin does not replace the profile or token");
   await save();
   readResult(await modern.call(oauthCall));
   assert.equal(tokenRequests.length, 3, "an explicit same-value replacement invalidates the alias");
@@ -1602,7 +1655,7 @@ test("OAuth Client Credentials validates bounded tokens, reacquires on expiry, a
   }, tls);
   const build = await isolatedBuild(t);
   const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert), settings: { endpoint: api.url,
-    credentials: { service: oauthProfile(api.url, `${provider.url}/token`) } } });
+    credentials: { service: oauthProfile(`${provider.url}/token`) } } });
   for (const reply of [
     (res) => tokenJson(res, { token_type: "Basic" }),
     (res) => tokenJson(res, { expires_in: "30" }),
@@ -1651,7 +1704,7 @@ test("OAuth Client Credentials shares an exchange without sharing caller deadlin
   let answer = (res) => res.end("authorized");
   const api = await fixture(t, (_req, res) => answer(res), tls);
   const build = await isolatedBuild(t);
-  const settings = { endpoint: api.url, credentials: { service: oauthProfile(api.url, `${provider.url}/token`) } };
+  const settings = { endpoint: api.url, credentials: { service: oauthProfile(`${provider.url}/token`) } };
   const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert), settings }, legacyProtocolVersion);
   client.sendCall(710, { ...oauthCall, timeoutMs: 3_000 });
   const first = await pending.promise;
@@ -1694,12 +1747,12 @@ test("OAuth Client Credentials shares an exchange without sharing caller deadlin
   assert.equal(await client.finish(), "");
 });
 
-test("OAuth Client Credentials rejects unapproved origins and always verifies both HTTPS legs", limitTime, async (t) => {
+test("OAuth Client Credentials rejects HTTP and panel destinations and always verifies both HTTPS legs", limitTime, async (t) => {
   const tls = localhostCertificate();
   const provider = await fixture(t, (_req, res) => tokenJson(res), tls);
   const api = await fixture(t, (_req, res) => res.end(), localhostCertificate());
   const build = await isolatedBuild(t);
-  const settings = { endpoint: api.url, credentials: { service: oauthProfile(api.url, `${provider.url}/token`) } };
+  const settings = { endpoint: api.url, credentials: { service: oauthProfile(`${provider.url}/token`) } };
   const exception = { NODE_TLS_REJECT_UNAUTHORIZED: "0" };
   const untrusted = await openServer(t, { ...build, env: exception, settings });
   assertAbsentResponse(readResult(await untrusted.call(oauthCall), "token_acquisition_failed"));
@@ -1709,10 +1762,10 @@ test("OAuth Client Credentials rejects unapproved origins and always verifies bo
 
   const client = await openServer(t, { ...build, env: { ...exception, ...await trustCertificate(build, tls.cert) } });
   await writeSettings(build, { ...settings, endpoint: api.url.replace("https:", "http:") });
-  assertAbsentResponse(readResult(await client.call(oauthCall), "credential_origin_mismatch"));
+  assertAbsentResponse(readResult(await client.call(oauthCall), "credential_https_required"));
   const panel = new URL(await panelUrl(client));
   const panelHttps = panel.origin.replace("http:", "https:");
-  await writeSettings(build, { endpoint: panelHttps, credentials: { service: oauthProfile(panelHttps, `${provider.url}/token`) } });
+  await writeSettings(build, { ...settings, endpoint: panelHttps });
   assertAbsentResponse(readResult(await client.call(oauthCall), "endpoint_not_allowed"));
   assert.equal(provider.requests.length, 0);
 
@@ -1733,7 +1786,7 @@ test("OAuth Client Credentials does not send a write if the token expires during
   });
   const build = await isolatedBuild(t);
   const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert), settings: {
-    endpoint: api.url, credentials: { service: oauthProfile(api.url, `${provider.url}/token`) },
+    endpoint: api.url, credentials: { service: oauthProfile(`${provider.url}/token`) },
   } });
   client.sendCall(810, { ...oauthCall, method: "POST" });
   const resume = await handshake.promise;
@@ -1754,8 +1807,8 @@ async function callbackAddress(t) {
   return { url: `http://127.0.0.1:${portHolder.address().port}/oauth/%63allback`, release };
 }
 
-const authorizationProfile = (origin, provider, callbackUrl) => ({
-  mode: "oauthAuthorizationCode", origin, tokenUrl: `${provider}/token?audience=api%2fread`,
+const authorizationProfile = (provider, callbackUrl) => ({
+  mode: "oauthAuthorizationCode", tokenUrl: `${provider}/token?audience=api%2fread`,
   authorizationUrl: `${provider}/authorize?tenant=example%2fteam`, callbackUrl,
   clientId: "desktop-client", scope: "read write", stateContext: "local-context-only",
 });
@@ -1825,7 +1878,7 @@ test("OAuth Authorization Code binds the exact callback, enforces PKCE, and isol
   assert.match(html, /State is local context only/);
   assert.doesNotMatch(html, /Username|name="usePkce"/);
 
-  const profile = authorizationProfile(api.url, provider.url, callbackUrl);
+  const profile = authorizationProfile(provider.url, callbackUrl);
   const metadata = { ...profile, alias: "service", kind: "credential", grant: "authorization_code" };
   for (const invalid of [callbackUrl.replace("127.0.0.1", "localhost"), callbackUrl.replace(/:\d+\//, "/"),
     callbackUrl.replace(/\/oauth\/.*/, ""), `${callbackUrl}?`, `${callbackUrl}#`, `https${callbackUrl.slice(4)}`]) {
@@ -1927,6 +1980,22 @@ test("OAuth Authorization Code binds the exact callback, enforces PKCE, and isol
 
   assert.equal((await fetch(authorizationCallback(await startProfileAuthorization(first, profile), "first-instance-demo"))).status, 200);
   assert.equal((await fetch(authorizationCallback(await startProfileAuthorization(second, profile), "second-instance-demo"))).status, 200);
+  const exchangesBeforeSelection = tokenInputs.length;
+  await selectProfile(modern, "service");
+  assert.equal(await session(first), "signed-in");
+  const activeResult = readResult(await modern.call());
+  assert.equal(activeResult.code, 200);
+  // The fixture also echoes the latest exchange's data, which belongs to the other instance here.
+  assert.ok(activeResult.body.startsWith("[REDACTED] "));
+  const otherApi = await fixture(t, (req, res) => res.end(req.headers.authorization), tls);
+  await saveOrdinary(first, { endpoint: otherApi.url });
+  assert.equal(await session(first), "signed-in");
+  assert.equal(readResult(await modern.call()).body, "[REDACTED]");
+  assert.equal(readResult(await legacy.call(oauthCall)).body, "[REDACTED]");
+  assert.deepEqual(otherApi.requests, [["GET", "/"], ["GET", "/"]]);
+  await selectProfile(modern, null);
+  assert.equal(await session(second), "signed-in");
+  assert.equal(tokenInputs.length, exchangesBeforeSelection);
   const signedIn = await profilesState(first);
   assert.equal(signedIn.profiles[0].session, "signed-in");
   assert.equal(JSON.stringify(signedIn).includes(fixtureAccess), false);
@@ -1951,6 +2020,176 @@ test("OAuth Authorization Code binds the exact callback, enforces PKCE, and isol
   assert.equal(await legacy.finish(), "");
 });
 
+test("active credential HTTP defaults support one-call overrides and survive profile changes safely", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const pending = Promise.withResolvers();
+  const received = [];
+  const api = await fixture(t, (req, res) => {
+    received.push([req.method, req.headers.authorization]);
+    if (req.url.includes("?hold=")) pending.resolve(res);
+    else res.end("ok");
+  }, tls);
+  const otherReceived = [];
+  const otherApi = await fixture(t, (req, res) => { otherReceived.push(req.headers.authorization); res.end("alternate API"); }, tls);
+  const insecure = await fixture(t, (_req, res) => res.end("no managed authentication"));
+  const build = await isolatedBuild(t);
+  const env = await trustCertificate(build, tls.cert);
+  await writeSettings(build, { endpoint: api.url });
+  const modern = await openServer(t, { ...build, env });
+  const legacy = await openServer(t, { ...build, env }, legacyProtocolVersion);
+  const panel = await panelUrl(modern);
+  const add = async (alias, value) => {
+    const { ticket } = await reviewProfile(panel, { kind: "add", alias, mode: "bearer" });
+    assert.equal((await saveProfile(panel, { ticket, value })).status, 200);
+  };
+  const remove = async (alias) => {
+    const { ticket } = await reviewProfile(panel, { kind: "remove", alias });
+    assert.equal((await saveProfile(panel, { ticket })).status, 200);
+  };
+  const sentAs = async (client, args, expected) => {
+    assert.equal(readResult(await client.call(args)).code, 200);
+    assert.deepEqual(received.at(-1), [args.method ?? "GET", expected]);
+  };
+  await add("dev", "synthetic-dev-token");
+  assert.deepEqual(await listProfiles(modern), { profiles: [{ alias: "dev", mode: "bearer" }], activeCredentialAlias: null });
+  await sentAs(modern, { method: "POST" }, undefined);
+  await add("staging", "synthetic-staging-token");
+  await selectProfile(modern, "dev");
+  await selectProfile(legacy, "staging");
+  for (const [client, active, override] of [[modern, "dev", "staging"], [legacy, "staging", "dev"]]) {
+    await sentAs(client, { method: "POST" }, `Bearer synthetic-${active}-token`);
+    await sentAs(client, { credentialAlias: override }, `Bearer synthetic-${override}-token`);
+    await sentAs(client, {}, `Bearer synthetic-${active}-token`);
+    await sentAs(client, { method: "POST", credentialAlias: null }, undefined);
+    const before = api.connections();
+    for (const [args, failure] of [[{ credentialAlias: "missing" }, "credential_not_found"],
+      [{ credentialAlias: false }, "invalid_arguments"], [{ headers: { authorization: "caller" } }, "credential_header_conflict"]]) {
+      assertAbsentResponse(readResult(await client.call(args), failure));
+    }
+    assert.equal(api.connections(), before);
+    assert.equal((await listProfiles(client)).activeCredentialAlias, active);
+  }
+
+  const change = await review(panel, ordinaryForm({ endpoint: otherApi.url }));
+  const reviewHtml = await change.clone().text();
+  assert.match(reviewHtml, /Future requests can send a managed credential or access token.*active profile/);
+  assert.match(reviewHtml, /Certificate verification checks the server’s identity.*credentialAlias: null/);
+  assert.equal(otherApi.connections(), 0);
+  assert.equal((await postForm(panel, "save", { ticket: await formTicket(change) })).status, 200);
+  for (const [client, active, override] of [[modern, "dev", "staging"], [legacy, "staging", "dev"]]) {
+    assert.equal(readResult(await client.call()).body, "alternate API");
+    assert.equal(readResult(await client.call({ credentialAlias: override })).body, "alternate API");
+    assert.equal(readResult(await client.call({ credentialAlias: null })).body, "alternate API");
+    assert.deepEqual(otherReceived.slice(-3), [`Bearer synthetic-${active}-token`, `Bearer synthetic-${override}-token`, undefined]);
+    assert.equal((await listProfiles(client)).activeCredentialAlias, active);
+  }
+  await saveOrdinary(panel, { endpoint: api.url });
+  const edited = await reviewProfile(panel, { kind: "edit", alias: "staging", mode: "bearer" });
+  assert.equal((await saveProfile(panel, { ticket: edited.ticket, value: "synthetic-edited-staging-token" })).status, 200);
+  assert.equal((await listProfiles(modern)).activeCredentialAlias, "dev");
+  await sentAs(modern, {}, "Bearer synthetic-dev-token");
+
+  await saveOrdinary(panel, { endpoint: insecure.url });
+  assertAbsentResponse(readResult(await modern.call(), "credential_https_required"));
+  assert.equal(insecure.connections(), 0);
+  assert.equal(readResult(await modern.call({ credentialAlias: null })).code, 200);
+  await saveOrdinary(panel, { endpoint: api.url });
+
+  const beforeSwitch = received.length;
+  modern.sendCall(701, { query: [["hold", ""]] });
+  const response = await pending.promise;
+  assert.deepEqual(received.at(-1), ["GET", "Bearer synthetic-dev-token"]);
+  await selectProfile(modern, "staging");
+  response.end("completed before switching credentials");
+  assert.equal(readResult(await modern.receive(701)).body, "completed before switching credentials");
+  assert.equal(received.length, beforeSwitch + 1);
+  await sentAs(modern, {}, "Bearer synthetic-edited-staging-token");
+
+  for (const name of ["staging", "dev"]) {
+    await remove(name);
+    const remaining = name === "staging" ? [{ alias: "dev", mode: "bearer" }] : [];
+    assert.deepEqual(await listProfiles(modern), { profiles: remaining, activeCredentialAlias: "staging" });
+    const before = api.connections();
+    assertAbsentResponse(readResult(await modern.call(), "credential_not_found"));
+    assert.equal(api.connections(), before);
+  }
+  profileToolResult(await modern.call({ credentialAlias: "staging" }, selectProfileToolName), "credential_not_found");
+  await add("staging", "synthetic-replacement-token");
+  await sentAs(modern, {}, "Bearer synthetic-replacement-token");
+  await selectProfile(modern, null);
+  await sentAs(modern, {}, undefined);
+  assert.equal(await modern.finish(), "");
+  assert.equal(await legacy.finish(), "");
+});
+
+test("http_request captures the active alias before waiting for its settings snapshot", limitTime, async () => {
+  const settings = settingsSchema.parse({ endpoint: "https://api.example.test/", credentials: {
+    dev: { mode: "bearer", token: "synthetic-dev" },
+    staging: { mode: "apiKey", headerName: "content-type", key: "synthetic-staging" },
+  } });
+  const snapshot = { kind: "ok", settings, credentialRevisions: {} };
+  const blocked = Promise.withResolvers();
+  const handlers = new Map();
+  registerHttpHandlers({ setRequestHandler: (method, handler) => handlers.set(method, handler) },
+    { read: async () => snapshot, recover: () => blocked.promise }, {}, () => assert.fail("No network expected"), { prune() {} });
+  const call = (name, args) => handlers.get("tools/call")({ params: { name, arguments: args } }, { mcpReq: { signal: new AbortController().signal } });
+  await call(selectProfileToolName, { credentialAlias: "dev" });
+  const args = { method: "POST", body: { type: "json", value: null }, headers: { authorization: "caller" } };
+  const pending = call(httpToolName, args);
+  await call(selectProfileToolName, { credentialAlias: "staging" });
+  blocked.resolve(snapshot);
+  assert.equal((await pending).structuredContent.error.kind, "credential_header_conflict");
+  assert.equal((await call(httpToolName, args)).structuredContent.error.kind, "credential_unusable");
+});
+
+test("a successful read through an active Digest profile prepares writes for that profile and origin only", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const startApi = (counts) => fixture(t, (req, res) => {
+    const auth = req.headers.authorization;
+    if (!auth || !verifyDigest(req.method, req.url, Buffer.alloc(0), auth, "SHA-256", "auth")) {
+      return res.writeHead(401, { "WWW-Authenticate": digestChallenge("SHA-256", "auth") }).end();
+    }
+    counts.push(digestFields(auth).nc);
+    res.end("ok");
+  }, tls);
+  const firstCounts = [], secondCounts = [];
+  const api = await startApi(firstCounts);
+  const otherApi = await startApi(secondCounts);
+  const build = await isolatedBuild(t);
+  const env = await trustCertificate(build, tls.cert);
+  const dev = { mode: "digest", ...digestUser };
+  const settings = { endpoint: api.url, credentials: { dev, staging: { ...dev, username: "synthetic-missing-user" } } };
+  const client = await openServer(t, { ...build, env, settings });
+  await selectProfile(client, "dev");
+  const post = { method: "POST" };
+  const blocked = async () => {
+    const before = api.connections();
+    assertAbsentResponse(readResult(await client.call(post), "digest_challenge_required"));
+    assert.equal(api.connections(), before);
+  };
+  assert.equal(readResult(await client.call({ credentialAlias: null })).code, 401);
+  await blocked();
+  assert.equal(readResult(await client.call()).code, 200);
+  assert.equal(readResult(await client.call(post)).code, 200);
+  await selectProfile(client, "staging");
+  await blocked();
+  assert.equal(readResult(await client.call({ ...post, credentialAlias: "dev" })).code, 200);
+  assert.deepEqual(api.requests.map(([method]) => method), ["GET", "GET", "GET", "POST", "POST"]);
+  const panel = await panelUrl(client);
+  await selectProfile(client, "dev");
+  await saveOrdinary(panel, { endpoint: otherApi.url });
+  assertAbsentResponse(readResult(await client.call(post), "digest_challenge_required"));
+  assert.equal(otherApi.connections(), 0);
+  assert.equal(readResult(await client.call()).code, 200);
+  assert.equal(readResult(await client.call(post)).code, 200);
+  assert.deepEqual(otherApi.requests.map(([method]) => method), ["GET", "GET", "POST"]);
+  assert.deepEqual(secondCounts, ["00000001", "00000002"]);
+  await saveOrdinary(panel, { endpoint: api.url });
+  assert.equal(readResult(await client.call(post)).code, 200);
+  assert.deepEqual(firstCounts, ["00000001", "00000002", "00000003", "00000004"]);
+  assert.equal(await client.finish(), "");
+});
+
 test("OAuth Authorization Code confidential refresh rotates atomically and cannot undo sign-out or profile replacement", limitTime, async (t) => {
   const tls = localhostCertificate();
   const tokenInputs = [];
@@ -1971,7 +2210,7 @@ test("OAuth Authorization Code confidential refresh rotates atomically and canno
   }, tls);
   const { url: callbackUrl, release } = await callbackAddress(t);
   const build = await isolatedBuild(t);
-  const profile = { ...authorizationProfile(api.url, provider.url, callbackUrl), clientSecret: "synthetic code+secret" };
+  const profile = { ...authorizationProfile(provider.url, callbackUrl), clientSecret: "synthetic code+secret" };
   const settings = { endpoint: api.url, credentials: { service: profile } };
   const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert), settings }, legacyProtocolVersion);
   const panel = await panelUrl(client);
@@ -2034,8 +2273,8 @@ test("OAuth Authorization Code discards expired browser attempts without touchin
   await release();
   const schedule = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => schedule(fn, ms === 300_000 ? 250 : ms, ...args));
-  const profile = authorizationProfile("https://api.example.test", "https://provider.example.test", callbackUrl);
-  const snapshot = { kind: "ok", settings: { endpoint: profile.origin, credentials: { service: profile } },
+  const profile = authorizationProfile("https://provider.example.test", callbackUrl);
+  const snapshot = { kind: "ok", settings: { endpoint: "https://api.example.test", credentials: { service: profile } },
     credentialRevisions: { service: "revision" } };
   let requests = 0;
   const oauth = oauthSessions({ read: async () => snapshot }, async () => { requests++; return false; }, async () => true);
@@ -2056,7 +2295,7 @@ test("panel publication failure does not disable the HTTP tool or advertise an u
   const other = await openServer(t, build);
   const otherUrl = await panelUrl(other);
   const client = await openServer(t, { ...build, env: { TEST_PANEL_STARTUP: "fail" } });
-  assert.deepEqual((await client.request("tools/list")).result.tools.map(({ name }) => name), [httpToolName, linkToolName]);
+  assert.deepEqual((await client.request("tools/list")).result.tools.map(({ name }) => name), discoveredToolNames);
   const link = (await client.call({}, linkToolName)).result;
   assert.equal(link.isError, true);
   assert.equal(link.structuredContent, undefined);
@@ -2072,7 +2311,7 @@ test("panel publication failure does not disable the HTTP tool or advertise an u
   assert.equal(await other.finish(), "");
 });
 
-test("MCP 2026 discovery lists both tools without an endpoint and keeps diagnostics off stdout", { timeout: 5_000 }, async (t) => {
+test("MCP 2026 discovery lists tools without an endpoint and keeps diagnostics off stdout", { timeout: 5_000 }, async (t) => {
   const { send, request, finish } = launchPostMate(await isolatedBuild(t));
   const params = { _meta: {
     "io.modelcontextprotocol/protocolVersion": modernProtocolVersion,
@@ -2089,7 +2328,7 @@ test("MCP 2026 discovery lists both tools without an endpoint and keeps diagnost
   assertCacheableResult(discovery, "server/discover");
 
   const listed = await request(2, "tools/list", params);
-  assert.deepEqual(listed.result?.tools.map(({ name }) => name), [httpToolName, linkToolName]);
+  assert.deepEqual(listed.result?.tools.map(({ name }) => name), discoveredToolNames);
   assertCacheableResult(listed.result, "tools/list");
   assert.ok((await finish()) === "PostMate: MCP protocol or transport error.",
     "Expected only the fixed protocol diagnostic on stderr");
@@ -2109,8 +2348,97 @@ test("MCP 2025 initialize followed by tools/list matches Auggie discovery", { ti
 
   send({ method: "notifications/initialized" });
   const listed = await request(2, "tools/list", {});
-  assert.deepEqual(listed.result?.tools.map(({ name }) => name), [httpToolName, linkToolName]);
+  assert.deepEqual(listed.result?.tools.map(({ name }) => name), discoveredToolNames);
   assert.ok((await finish()) === "", "Expected no protocol diagnostics during legacy discovery");
+});
+
+function profileToolResult({ result, error }, expectedError) {
+  assert.equal(error, undefined);
+  assert.equal(result.isError ?? false, !!expectedError);
+  assert.equal(result.ttlMs ?? 0, 0, "Runtime profile results must not be cached");
+  const data = result.structuredContent;
+  assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(data) }]);
+  if (expectedError) {
+    assert.equal(data.error.kind, expectedError);
+    assert.equal(typeof data.error.message, "string");
+    assert.deepEqual(Object.keys(data), ["error"]);
+    assert.deepEqual(Object.keys(data.error), ["kind", "message"]);
+  }
+  return data;
+}
+
+const listProfiles = async (client) => profileToolResult(await client.call({}, listProfilesToolName));
+const selectProfile = async (client, credentialAlias) =>
+  profileToolResult(await client.call({ credentialAlias }, selectProfileToolName));
+
+test("active credential tools are private, uncached, and instance-local on both MCP revisions", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const unreachable = await fixture(t, (_req, res) => res.end("unexpected"), tls);
+  const build = await isolatedBuild(t);
+  const settings = { credentials: {
+    "z-api": { mode: "apiKey", origin: unreachable.url, headerName: "X-Private-Fixture", key: "synthetic-api-key" },
+    "a-api": { mode: "oauthClientCredentials", origin: unreachable.url, tokenUrl: `${unreachable.url}/private-token-path`,
+      clientId: "synthetic-id", clientSecret: "synthetic-client-secret" },
+    "d-api": { mode: "digest", origin: unreachable.url, ...digestUser },
+  } };
+  await writeSettings(build, settings);
+  const original = await readFile(settingsPath(build), "utf8");
+  const modern = await openServer(t, build);
+  const legacy = await openServer(t, build, legacyProtocolVersion);
+  const store = settingsStore(build.storage);
+  const { credentialRevisions } = await store.read();
+  assert.deepEqual(Object.keys(credentialRevisions).sort(), ["a-api", "d-api"]);
+  const profiles = [{ alias: "a-api", mode: "oauthClientCredentials" }, { alias: "d-api", mode: "digest" }, { alias: "z-api", mode: "apiKey" }];
+  const notFoundMessage = "No saved credential matches the selected alias. Check the PostMate settings panel.";
+  for (const client of [modern, legacy]) {
+    const { result } = await client.request("tools/list");
+    const [list, set] = result.tools.slice(-2);
+    assert.equal(list.annotations.readOnlyHint, true);
+    assert.deepEqual(list.inputSchema, { type: "object", properties: {}, additionalProperties: false });
+    assert.equal(set.annotations.readOnlyHint, false);
+    assert.match(set.description, /explicitly asks/);
+    assert.deepEqual(set.inputSchema.required, ["credentialAlias"]);
+    assert.equal(set.inputSchema.additionalProperties, false);
+    assert.deepEqual(set.inputSchema.properties.credentialAlias.anyOf.map(({ type }) => type), ["string", "null"]);
+    assert.deepEqual(await listProfiles(client), { profiles, activeCredentialAlias: null });
+    for (const [name, args] of [[listProfilesToolName, { token: "synthetic-malformed-marker" }],
+      ...[undefined, {}, { credentialAlias: "" }, { credentialAlias: 0 },
+        { credentialAlias: null, token: "synthetic-malformed-marker" }].map((args) => [selectProfileToolName, args])]) {
+      const rejected = await client.call(args, name);
+      assert.equal(rejected.error?.code, -32602);
+      assert.doesNotMatch(JSON.stringify(rejected), /synthetic-malformed-marker/);
+    }
+    assert.deepEqual(await selectProfile(client, null), { activeCredentialAlias: null, changed: false });
+  }
+
+  assert.deepEqual(await selectProfile(modern, "a-api"), { activeCredentialAlias: "a-api", changed: true });
+  assert.deepEqual(await selectProfile(legacy, "d-api"), { activeCredentialAlias: "d-api", changed: true });
+  assert.deepEqual(await selectProfile(modern, "a-api"), { activeCredentialAlias: "a-api", changed: false });
+  for (const [client, name] of [[modern, "a-api"], [legacy, "d-api"]]) {
+    assert.deepEqual(profileToolResult(await client.call({ credentialAlias: "missing-fixture" }, selectProfileToolName),
+      "credential_not_found"), { error: { kind: "credential_not_found", message: notFoundMessage } });
+    assert.deepEqual(await listProfiles(client), { profiles, activeCredentialAlias: name });
+  }
+  assert.deepEqual(await selectProfile(legacy, null), { activeCredentialAlias: null, changed: true });
+  assert.equal((await listProfiles(modern)).activeCredentialAlias, "a-api");
+  assert.equal(await readFile(settingsPath(build), "utf8"), original);
+  assert.deepEqual((await store.read()).credentialRevisions, credentialRevisions);
+  await assert.rejects(readdir(historyPath(build)), { code: "ENOENT" });
+  assert.equal(unreachable.connections(), 0);
+  assert.equal(await modern.finish(), "");
+  const restarted = await openServer(t, build);
+  assert.deepEqual(await listProfiles(restarted), { profiles, activeCredentialAlias: null });
+
+  await selectProfile(restarted, "a-api");
+  await writeFile(settingsPath(build), "{invalid");
+  for (const client of [restarted, legacy]) {
+    profileToolResult(await client.call({}, listProfilesToolName), "settings_unavailable");
+    profileToolResult(await client.call({ credentialAlias: "z-api" }, selectProfileToolName), "settings_unavailable");
+  }
+  assert.deepEqual(await selectProfile(restarted, null), { activeCredentialAlias: null, changed: true });
+  assert.equal(await readFile(settingsPath(build), "utf8"), "{invalid");
+  assert.equal(await restarted.finish(), "");
+  assert.equal(await legacy.finish(), "");
 });
 
 test("credential schemas accept an alias and an HTTPS origin, not inline secrets", () => {
@@ -2164,7 +2492,7 @@ test("blocked local-data leaves MCP discoverable without overwriting data or ech
   const build = await isolatedBuild(t);
   await writeFile(build.storage, "do not overwrite");
   const client = await openServer(t, build);
-  assert.deepEqual((await client.request("tools/list")).result.tools.map(({ name }) => name), [httpToolName, linkToolName]);
+  assert.deepEqual((await client.request("tools/list")).result.tools.map(({ name }) => name), discoveredToolNames);
   const data = readResult(await client.call(), "settings_unavailable");
   assertAbsentResponse(data);
   assert.equal(data.responseTimeMs, null);
@@ -2185,7 +2513,7 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
     const client = await openServer(t, { settings: { endpoint: `${http.url}/configured` } }, revision);
     const listed = (await client.request("tools/list")).result;
     if (revision === modernProtocolVersion) assertCacheableResult(listed, "tools/list");
-    assert.deepEqual(listed.tools.map(({ name }) => name), [httpToolName, linkToolName]);
+    assert.deepEqual(listed.tools.map(({ name }) => name), discoveredToolNames);
     const tool = listed.tools.find(({ name }) => name === httpToolName);
     assert.match(tool.description, /call settings and share the returned local link/);
     const url = await panelUrl(client);
@@ -2653,7 +2981,7 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
     assert.deepEqual(Object.keys(properties).sort(), [
       "body", "credentialAlias", "headers", "maxResponseBodyBytes", "method", "query", "returnResponseHeaderValues", "timeoutMs",
     ]);
-    assert.equal(properties.credentialAlias.pattern, "^[a-z][a-z0-9-]{0,63}$");
+    assert.deepEqual(properties.credentialAlias.anyOf, [{ type: "string", pattern: "^[a-z][a-z0-9-]{0,63}$" }, { type: "null" }]);
     assert.deepEqual(properties.method.enum, httpMethods);
     assert.equal(properties.maxResponseBodyBytes.maximum, 16_777_216);
     assert.equal((await httpCall(client, { method: "POST" })).body, "created");
@@ -3055,7 +3383,7 @@ test("http_request cancels an in-progress upload or response read without sendin
     client.cancel(id);
     req.resume();
     await closed.promise;
-    assert.equal((await client.request("tools/list")).result.tools.length, 2);
+    assert.deepEqual((await client.request("tools/list")).result.tools.map(({ name }) => name), discoveredToolNames);
   }
   started = Promise.withResolvers();
   closed = Promise.withResolvers();
@@ -3167,13 +3495,15 @@ test("managed credential preflight preserves error precedence and does not conne
   const secure = await fixture(t, (_req, res) => res.end(), localhostCertificate());
   const plain = await fixture(t, (_req, res) => res.end());
   const build = await isolatedBuild(t);
-  const { url: origin } = secure;
   const profiles = {
-    known: { mode: "bearer", origin, token: "fixture-bearer" },
-    otherport: { mode: "bearer", origin: "https://localhost:1", token: "fixture-bearer" },
-    otherhost: { mode: "bearer", origin: origin.replace("localhost", "127.0.0.1"), token: "fixture-bearer" },
-    reserved: { mode: "apiKey", origin, headerName: "hOsT", key: "fixture-reserved-key" },
-    generated: { mode: "apiKey", origin, headerName: "content-TYPE", key: "fixture-generated-key" },
+    known: { mode: "bearer", token: "fixture-bearer" },
+    basic: { mode: "basic", username: "synthetic-user", password: "synthetic-password" },
+    digest: { mode: "digest", ...digestUser },
+    service: oauthProfile(`${secure.url}/token`),
+    legacy: legacyPasswordProfile(`${secure.url}/token`),
+    interactive: authorizationProfile(secure.url, "http://127.0.0.1:8765/callback"),
+    reserved: { mode: "apiKey", headerName: "hOsT", key: "fixture-reserved-key" },
+    generated: { mode: "apiKey", headerName: "content-TYPE", key: "fixture-generated-key" },
   };
   const savedPolicy = { timeoutMs: 9876, httpBodyLimitBytes: 1234, returnResponseHeaderValues: false, allowedResponseHeaders: ["x-fixture"] };
   const active = { endpoint: secure.url, credentials: profiles, ...savedPolicy };
@@ -3187,7 +3517,7 @@ test("managed credential preflight preserves error precedence and does not conne
     endpoint_not_configured: "No HTTP endpoint is configured. Set the API endpoint in the PostMate settings panel.",
     invalid_arguments: "Invalid arguments for http_request. Check the tool input schema.",
     credential_not_found: "No saved credential matches the selected alias. Check the PostMate settings panel.",
-    credential_origin_mismatch: "The API endpoint must match the selected credential's trusted HTTPS origin.",
+    credential_https_required: "The saved API endpoint must use HTTPS when sending a managed credential.",
     credential_header_conflict: "A caller-supplied header conflicts with the selected credential. Remove the conflicting header.",
     credential_unusable: "The selected credential cannot be used for this request. Check the PostMate settings panel.",
   };
@@ -3210,12 +3540,17 @@ test("managed credential preflight preserves error precedence and does not conne
   await writeSettings(build, { ...active, endpoint: undefined });
   await check("endpoint_not_configured", { credentialAlias: "missing" });
   await writeSettings(build, { ...active, endpoint: plain.url });
-  await check("credential_origin_mismatch", { credentialAlias: "known", headers: { Authorization: "placeholder" } });
-  await writeSettings(build, active);
-  for (const credentialAlias of ["Invalid!", "", "a".repeat(65), null]) await check("invalid_arguments", { credentialAlias });
+  await check("credential_https_required", { credentialAlias: "known", headers: { Authorization: "placeholder" } });
+  for (const credentialAlias of Object.keys(profiles)) await check("credential_https_required", { credentialAlias });
+  await selectProfile(client, "service");
+  await check("credential_https_required", { method: "POST" });
+  for (const credentialAlias of ["Invalid!", "", "a".repeat(65), 0]) await check("invalid_arguments", { credentialAlias });
   await check("invalid_arguments", { credentialAlias: "missing", method: "POST", body: rawBody("a".repeat(1235)) });
   await check("credential_not_found", { credentialAlias: "constructor" });
-  for (const credentialAlias of ["otherport", "otherhost"]) await check("credential_origin_mismatch", { credentialAlias });
+  assert.equal(plain.connections(), 0);
+  assert.equal(secure.connections(), 0);
+  assert.equal(readResult(await client.call({ credentialAlias: null })).code, 200);
+  await writeSettings(build, active);
   await check("credential_header_conflict", { credentialAlias: "known", headers: { aUtHoRiZaTiOn: "placeholder" } });
   await check("credential_header_conflict", { credentialAlias: "generated", method: "POST", body: { type: "json", value: null },
     headers: { "CONTENT-type": "application/json" } });
@@ -3225,7 +3560,7 @@ test("managed credential preflight preserves error precedence and does not conne
   assert.deepEqual(await readdir(historyPath(build)), ["1.json"]);
   assert.deepEqual(await readFile(historyPath(build, "1.json")), history);
   assert.equal(secure.connections(), 0);
-  assert.equal(plain.connections(), 0);
+  assert.deepEqual(plain.requests, [["GET", "/"]]);
   assert.equal(await client.finish(), "");
 });
 
@@ -3395,7 +3730,7 @@ test("TLS panel verification overrides leave OAuth and Digest verification manda
   const api = await fixture(t, (_req, res) => res.end("fixture"), tls);
   const build = await isolatedBuild(t);
   const client = await openServer(t, { ...build, env: { NODE_TLS_REJECT_UNAUTHORIZED: "1" }, settings: { endpoint: api.url,
-    credentials: { service: oauthProfile(api.url, provider.url), "digest-api": { mode: "digest", origin: api.url, ...digestUser } } } });
+    credentials: { service: oauthProfile(provider.url), "digest-api": { mode: "digest", ...digestUser } } } });
   const panel = await panelUrl(client);
   const preview = await reviewTls(panel, "", "0");
   assert.equal(preview.status, 200);
@@ -3500,7 +3835,7 @@ test("trusted certificates outside their validity period have distinct TLS failu
   }
 });
 
-test("only NODE_TLS_REJECT_UNAUTHORIZED=0 permits unverified HTTPS with saved credentials, without relaxing origin checks or redaction", limitTime, async (t) => {
+test("only NODE_TLS_REJECT_UNAUTHORIZED=0 permits unverified HTTPS with saved credentials, without permitting HTTP or relaxing redaction", limitTime, async (t) => {
   const tls = localhostCertificate();
   const received = [];
   const reflect = (req, res) => {
@@ -3516,7 +3851,7 @@ test("only NODE_TLS_REJECT_UNAUTHORIZED=0 permits unverified HTTPS with saved cr
   const launch = async (value, endpoint = origin) => {
     const build = await isolatedBuild(t);
     const settings = { endpoint, allowedResponseHeaders: ["x-reflected"], credentials: {
-      selected: { mode: "bearer", origin: endpoint, token }, mismatched: { mode: "bearer", origin: api.url, token },
+      selected: { mode: "bearer", token },
     } };
     return openServer(t, { ...build, settings, env: {
       ...await trustCertificate(build, tls.cert), NODE_TLS_REJECT_UNAUTHORIZED: value,
@@ -3528,11 +3863,13 @@ test("only NODE_TLS_REJECT_UNAUTHORIZED=0 permits unverified HTTPS with saved cr
   assert.deepEqual(api.requests, []);
   assert.equal(await stillVerified.finish(), "");
 
-  const insecure = await launch("0");
+  const http = await launch("0", origin.replace("https:", "http:"));
   const before = api.connections();
-  assertAbsentResponse(readResult(await insecure.call({ credentialAlias: "mismatched" }), "credential_origin_mismatch"));
+  assertAbsentResponse(readResult(await http.call(alias), "credential_https_required"));
   assert.equal(api.connections(), before);
   assert.deepEqual(received, []);
+  assert.equal((await http.finish()).includes(token), false);
+  const insecure = await launch("0");
 
   async function assertRedacted(client) {
     const raw = await client.call(alias);
@@ -3579,7 +3916,7 @@ test("managed calls keep the original endpoint and credential when the panel sav
   assert.deepEqual(previous.requests, []);
   try {
     await saveOrdinary(panel, { endpoint: `${next.url}/updated` });
-    const ticket = await formTicket(await review(panel, { kind: "credential", alias: "selected", mode: "bearer", origin: next.url }));
+    const ticket = await formTicket(await review(panel, { kind: "credential", alias: "selected", mode: "bearer" }));
     assert.equal((await postForm(panel, "save", { ticket, value: newToken })).status, 200);
   } finally {
     resume();
