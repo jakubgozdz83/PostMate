@@ -10,6 +10,7 @@ const config = {
   route: "/connection",
   toDraft: ({ endpoint }: { endpoint: string | null }) => ({ endpoint: endpoint ?? "" }),
   fromReview: (endpoint: string | null) => ({ endpoint: endpoint ?? "" }),
+  toFields: (draft: { endpoint: string }) => draft,
   validate: ({ endpoint }: { endpoint: string }) => invalidEndpoint(endpoint) ? {
     field: "endpoint", message: "Enter an absolute HTTP or HTTPS URL without login information, a query, or a fragment.",
   } : undefined,

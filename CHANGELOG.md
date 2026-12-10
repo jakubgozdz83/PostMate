@@ -6,7 +6,8 @@ Notable changes to PostMate are recorded here.
 
 ### Added
 
-- Add separate Connection, HTTP Policies, and Credential Profiles views to the local settings panel. Review changes before saving without probing the API. HTTP Policies shows defaults and per-call overrides and preserves an empty response header allowlist. Credential Profiles adds mode-specific forms, explicit credential reveal, and instance-local OAuth session controls. The classic forms remain available.
+- Add separate Connection, HTTP Policies, and Credential Profiles views to the local settings panel. Review changes before saving without probing the API. HTTP Policies puts saved values directly in three editor cards and offers searchable response header suggestions, custom names, and a deliberately empty allowlist. Credential Profiles adds mode-specific forms, explicit credential reveal, and instance-local OAuth session controls. The classic forms remain available.
+- Add a TLS settings view with reviewed overrides for Node's extra CA bundle and verification mode, without a restart. OAuth and Digest still require verified HTTPS. Move contextual help to tooltips next to individual settings and simplify the top bar.
 - Add HTTP Digest Auth profiles with verified HTTPS, SHA-256 and SHA-512/256 (including session variants), and opt-in legacy MD5. A Digest read can answer one challenge; a write requires a matching challenge from a successful read in the same MCP instance and is never retried.
 - Add opt-in OAuth 2.0 Password Credentials for legacy integrations. The confirmed token endpoint alone receives the username and password; `http_request` sends only the access token to the matching API origin and never falls back to another grant.
 - Add OAuth 2.0 Authorization Code with S256 PKCE for public and confidential clients. The embedded panel signs in through a one-time loopback callback; on-demand refresh and local sign-out are isolated to the MCP instance.
@@ -27,6 +28,9 @@ Notable changes to PostMate are recorded here.
 
 ### Changed
 
+- **Breaking:** Rename the MCP settings-link tool from `get_settings_ui_url` to `settings` on both supported protocol versions. Update direct calls and reconnect the client after upgrading. The input, result, saved settings, and `http_request` contract are unchanged.
+- Rewrite settings tooltips in plain language and use a locally available UI font with more generous line spacing. No external fonts are loaded.
+- Default the HTTP request and response body limits to 1 MiB when no limit is saved. Preserve existing saved limits, the 16 MiB ceiling, and the separate MCP input budget. Clarify that the response header sharing checkbox controls which values reach the AI agent through tool results.
 - Run an independent loopback settings panel inside each MCP process and close it on stdio shutdown. Standalone mode has its own five-minute listener. Keep settings shared and block direct API requests to all registered panel listeners from the same installation.
 - Redact known saved credential values in `http_request` responses even without an alias, including the HTML- and JSON-escaped forms. Omit incomplete response bodies when saved credentials are present.
 - Report actionable DNS, connection, TLS, and HTTP response failures from `http_request`, with an allowlisted Node.js `error.causeCode` when available. Preserve the status and filtered response data rather than exposing raw exceptions.

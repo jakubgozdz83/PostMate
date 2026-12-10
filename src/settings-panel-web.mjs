@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { alias, bodyBytes, credential, credentialMetadata, defaultSettings, distinctOAuthCallbacks, ordinarySettings } from "./local-settings.js";
+import { alias, bodyBytes, credential, credentialMetadata, defaultSettings, distinctOAuthCallbacks, ordinarySettings, tlsSettings } from "./local-settings.js";
 import { escapeHtml as escape } from "./node-runtime.mjs";
 import { timeoutMs } from "./read-config.js";
+import { caForConnection, canOverrideExtraCa, maxCaPathLength } from "./tls-settings.mjs";
 
 const unavailable = "Settings are unavailable. Run the standalone panel at startup, make an MCP HTTP call to retry recovery, or check access to dist/local-data/.";
 const stale = "Settings changed or this form expired. Open the settings form and try again.";
@@ -51,11 +52,29 @@ const httpPolicies = {
         return { field, error: `Enter a whole number from ${min.toLocaleString("en-US")} to ${max.toLocaleString("en-US")}.` };
       }
       case "returnResponseHeaderValues": return { field, error: "Choose whether to show allowed response header values." };
-      default: return { field: "allowedResponseHeaders", error: "Enter up to 256 valid HTTP header names separated by commas, or leave the list blank." };
+      default: return { field: "allowedResponseHeaders", error: "Use up to 256 valid HTTP header names, or leave the list empty." };
     }
   },
 };
-const sectionRoutes = new Map([connection, httpPolicies].flatMap((section) =>
+const tls = {
+  id: "tls", fields: Object.keys(tlsSettings.shape),
+  info: () => ({ canOverrideExtraCa: canOverrideExtraCa(), maxCaPathLength }),
+  snapshot: ({ tlsExtraCaCerts, tlsRejectUnauthorized }) => ({ tlsExtraCaCerts: tlsExtraCaCerts ?? null, tlsRejectUnauthorized: tlsRejectUnauthorized ?? null }),
+  parse(params) {
+    const verify = params.get("tlsRejectUnauthorized");
+    const parsed = tlsSettings.safeParse({ tlsExtraCaCerts: params.get("tlsExtraCaCerts") || undefined,
+      tlsRejectUnauthorized: verify === "" ? undefined : verify === "1" ? true : verify === "0" ? false : null });
+    if (parsed.success) return { data: parsed.data };
+    const field = parsed.error.issues[0]?.path[0];
+    return { field, error: field === "tlsExtraCaCerts" ? "Enter an absolute local file path or leave it blank." : "Choose a TLS verification mode." };
+  },
+  async check({ tlsExtraCaCerts }) {
+    if (tlsExtraCaCerts === undefined) return;
+    if (!canOverrideExtraCa()) return { field: "tlsExtraCaCerts", error: "This Node runtime does not support replacing its launch CA bundle. Use the launch environment instead." };
+    if (!await caForConnection(tlsExtraCaCerts)) return { field: "tlsExtraCaCerts", error: "Choose a readable local PEM file containing only certificates (up to 1 MiB)." };
+  },
+};
+const sectionRoutes = new Map([connection, httpPolicies, tls].flatMap((section) =>
   ["state", "review", "save"].map((action) => [`/${section.id}/${action}`, { section, action }])));
 const connectionAssets = new Map([
   ["/panel-assets/connection.js", [new URL("./panel-connection.js", import.meta.url), "text/javascript; charset=utf-8"]],
@@ -229,7 +248,8 @@ function renderSettings(res, { settings, credentialRevisions }, ticket, oauth, i
     "<p>Use an HTTP(S) URL without login information, a query, or a fragment. Do not put secrets in the path.</p>" +
     field("Timeout (ms)", "timeoutMs", settings.timeoutMs, "number") +
     field("HTTP body limit (bytes)", "httpBodyLimitBytes", settings.httpBodyLimitBytes, "number") +
-    `<p><label><input name="returnResponseHeaderValues" type="checkbox" value="true"${settings.returnResponseHeaderValues ? " checked" : ""}> Show allowed response header values by default</label></p>` +
+    `<p>Built-in HTTP body limit: ${policyInfo.defaults.httpBodyLimitBytes.toLocaleString("en-US")} bytes (${policyInfo.defaults.httpBodyLimitBytes / 1_048_576} MiB).</p>` +
+    `<p><label><input name="returnResponseHeaderValues" type="checkbox" value="true"${settings.returnResponseHeaderValues ? " checked" : ""}> Share allowlisted response header values with the AI agent</label></p>` +
     field("Allowed response header names (comma-separated)", "allowedResponseHeaders", settings.allowedResponseHeaders.join(", ")),
   "Review settings");
   const profiles = Object.entries(settings.credentials).map(([name, profile]) =>
@@ -388,6 +408,8 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
       if (section === connection && !(await destinationAllowed(parsed.data.endpoint))) {
         return json(res, 400, { error: disallowedEndpoint, field: "endpoint" });
       }
+      const invalid = section === tls && await tls.check(parsed.data);
+      if (invalid) return json(res, 400, invalid);
       const previous = section.snapshot(current.settings);
       const proposed = section.snapshot(parsed.data);
       if (JSON.stringify(previous) === JSON.stringify(proposed)) return json(res, 400, { error: "The settings have not changed." });
@@ -398,6 +420,8 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
     if (section === connection && !(await destinationAllowed(ticket.patch.endpoint))) {
       return json(res, 400, { error: disallowedEndpoint, field: "endpoint" });
     }
+    const invalid = section === tls && await tls.check(ticket.patch);
+    if (invalid) return json(res, 400, invalid);
     const saved = await store.save(current.stamp, { ...current.settings, ...ticket.patch });
     if (saved === "stale") return json(res, 409, { error: staleEdit });
     if (saved !== "saved" && saved !== "saved_cleanup_warning") {
@@ -430,12 +454,12 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
       if (req.method !== "GET") return json(res, 405, { error: "Use GET." });
       const current = await store.read();
       if (current.kind !== "ok") return json(res, 503, { error: unavailable });
-      return json(res, 200, { ...section.snapshot(current.settings), ...section.info,
+      return json(res, 200, { ...section.snapshot(current.settings), ...(section === tls ? tls.info() : section.info),
         ticket: issue({ step: `${section.id}-edit`, stamp: current.stamp }) });
     }
     const profileAction = profileRoutes.get(req.url);
     if (profileAction) return handleProfiles(req, res, profileAction, exact("origin", url.origin));
-    if (req.method === "GET" && (req.url === "/" || req.url === "/http-policies" || req.url === profilePath || req.url === "/classic")) {
+    if (req.method === "GET" && (req.url === "/" || req.url === "/http-policies" || req.url === "/tls" || req.url === profilePath || req.url === "/classic")) {
       const interactive = req.url !== "/classic";
       const current = await store.read();
       if (current.kind !== "ok") return page(res, 503, `<p>${unavailable}</p>`, interactive);
@@ -552,7 +576,7 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
     const ticket = getTicket(params.get("ticket"), "save");
     if (ticket?.stamp !== stamp) return page(res, 409, stale);
     let next = settings;
-    if (ticket.kind === "settings") next = { ...ticket.ordinary, credentials: settings.credentials };
+    if (ticket.kind === "settings") next = { ...settings, ...ticket.ordinary };
     if (ticket.kind === "remove") delete next.credentials[ticket.name];
     if (ticket.kind === "credential") {
       const profile = parseProfileValue(params, ticket.metadata);

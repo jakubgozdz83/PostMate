@@ -17,13 +17,15 @@ PostMate serves MCP `2026-07-28` and accepts the MCP `2025-11-25` `initialize` h
 
 ## Configure PostMate
 
-Ask your agent for the settings link (`get_settings_ui_url`), or run `node dist/index.js --settings` and open the URL printed in the terminal. The link works only in a browser on the machine running PostMate. Do not forward it or enter credentials in the agent conversation.
+Ask your agent for the settings link (the `settings` tool), or run `node dist/index.js --settings` and open the URL printed in the terminal. The link works only in a browser on the machine running PostMate. Do not forward it or enter credentials in the agent conversation.
+
+If you previously called `get_settings_ui_url` directly, update the call to `settings` and reconnect your MCP client to the updated server. The old name is no longer accepted. No saved settings need to change.
 
 Each MCP instance has its own panel URL. Its panel closes when that instance disconnects. The standalone command starts a separate panel that expires after five minutes. All panels for the same installation share saved settings.
 
 The panel opens on **Connection**. Enter an absolute HTTP(S) endpoint without user information, a query, a fragment, or secrets in the path. Leave it blank to clear the saved address. Choose **Review change**, then **Confirm and save**. Saving does not test API reachability. The next call in any MCP instance from this installation uses the saved settings without reconnecting.
 
-Open **HTTP Policies** to edit the timeout, body limit, response header visibility, or response header allowlist separately from the endpoint. The form shows the saved values, built-in defaults, and per-call overrides. Leave the allowlist blank to expose no header values, even when visibility is enabled. All classic forms remain available at `/classic` on the same panel.
+Open **HTTP Policies** to edit **Request timeout**, **HTTP body limit**, and **Response headers** in three cards. Select **Share allowlisted response header values with the AI agent** to include those values in tool results. Use **Add header**, type to filter suggestions from the IANA HTTP Field Name Registry and common extensions, or enter a custom name. Removing every row omits all values, even when sharing is enabled. Select **?** next to a field for more information. Choose **Review changes**, then **Confirm and save**. The classic forms remain available at `/classic` on the same panel.
 
 To migrate, enter the old endpoint in the panel; PostMate no longer reads `.env` or `POSTMATE_*` settings. Use `http_request` with `method: "GET"` in place of the removed prototype.
 
@@ -37,7 +39,7 @@ For service-to-service OAuth, select **OAuth 2.0** → **Client Credentials**. E
 
 For user sign-in, register an exact loopback **Callback URL** with the provider, for example `http://127.0.0.1:49152/oauth/callback`. In the panel choose **OAuth 2.0** → **Authorization Code**, enter that callback, the provider's **Authorization URL** and **Access Token URL**, and the client ID. Leave **Client Secret** blank for a public client. For a confidential client the default is `client_secret_basic`, or choose `client_secret_post` if required. PostMate always uses PKCE with S256. **State** is optional local context, not the value sent to the provider.
 
-Open the panel from `get_settings_ui_url` in the MCP instance that will make the requests. Under **Credential Profiles**, choose **Sign in**, then **Confirm and sign in**. In the new tab, choose **Continue to authorization provider**. The callback port must be free, and distinct authorization servers need distinct callback URLs. After signing in, return to the panel, choose **Refresh session status**, and use the saved `credentialAlias`. An undated access token permits one call within 60 seconds; a refresh token can renew the session on demand. Choose **Sign out** and confirm to clear this instance's session, or sign in again if a call reports `authorization_required`. The standalone panel can edit the profile but cannot sign in or out. Signing out does not revoke the provider's tokens.
+Open the panel using `settings` in the MCP instance that will make the requests. Under **Credential Profiles**, choose **Sign in**, then **Confirm and sign in**. In the new tab, choose **Continue to authorization provider**. The callback port must be free, and distinct authorization servers need distinct callback URLs. After signing in, return to the panel, choose **Refresh session status**, and use the saved `credentialAlias`. An undated access token permits one call within 60 seconds; a refresh token can renew the session on demand. Choose **Sign out** and confirm to clear this instance's session, or sign in again if a call reports `authorization_required`. The standalone panel can edit the profile but cannot sign in or out. Signing out does not revoke the provider's tokens.
 
 For an existing integration that requires the legacy password grant, select **OAuth 2.0** → **Password Credentials**. Review the warning, explicitly enable the grant for that profile, and confirm the exact HTTPS **Access Token URL** before entering **Username** and **Password**. Client authentication works as for Authorization Code: leave **Client Secret** blank for a public client, or use `client_secret_basic` (default with a secret) or `client_secret_post` for a confidential client. A call with the alias sends the username and password only to that token endpoint; the API receives the Bearer access token. There is no browser sign-in, refresh, or fallback. [RFC 9700 §2.4](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.4) says not to use this grant; use Authorization Code with PKCE for new user integrations.
 
@@ -47,7 +49,9 @@ Before a Digest write, make a successful `GET`, `HEAD`, or `OPTIONS` call with t
 
 ### HTTPS and private certificates
 
-PostMate verifies HTTPS certificates and hostnames by default. If `http_request` reports `tls_certificate_untrusted`, first check the server's certificate chain. For an internal CA (certificate authority), obtain its trusted certificate in PEM format (often `.pem` or `.crt`) from your administrator. Set `NODE_EXTRA_CA_CERTS` to its absolute file path in the **MCP host's launch environment for PostMate**, not in the PostMate settings panel, `settings.json`, or tool arguments. For example:
+PostMate verifies HTTPS certificates and hostnames by default. If `http_request` reports `tls_certificate_untrusted`, first check the server's certificate chain. For an internal CA (certificate authority), obtain its trusted certificate in PEM format (often `.pem` or `.crt`) from your administrator. In the settings panel, open **TLS**, enter its absolute local file path under **Extra CA Certificates**, then review and confirm. The file must contain only PEM certificates and be no larger than 1 MiB.
+
+The saved path replaces the extra CA bundle set at launch, not Node's standard roots. It applies to new HTTPS connections without a restart, including OAuth token requests. If the file becomes unusable, PostMate fails the connection rather than falling back. Leave the path blank to inherit the MCP launch environment. The panel's CA override needs Node 22.15+ and a Node-managed trust store; where unavailable, use the launch environment instead. For example:
 
 ```json
 {
@@ -61,9 +65,9 @@ PostMate verifies HTTPS certificates and hostnames by default. If `http_request`
 }
 ```
 
-In Augment, edit the PostMate MCP server and add the variable under **Environment variables**. Restart PostMate from the MCP host after changing it: Node.js loads extra CA certificates at process startup. If the certificate is trusted but its name does not match the endpoint, use the DNS name covered by the certificate or have the certificate corrected. An endpoint entered as an IP needs that IP in the certificate's subject alternative names.
+In Augment, edit the PostMate MCP server and add the launch variable under **Environment variables**. Restart PostMate after changing a launch variable. If the certificate is trusted but its name does not match the endpoint, use the DNS name covered by the certificate or have the certificate corrected. An endpoint entered as an IP needs that IP in the certificate's subject alternative names.
 
-**Local development only:** `NODE_TLS_REJECT_UNAUTHORIZED=0` skips certificate and hostname verification for No Auth, Bearer Token, Basic Auth, and header API key calls. An impersonated server could capture the credentials, so use disposable test credentials and synthetic data only. OAuth 2.0 and Digest always verify the API; OAuth also verifies the token endpoint. Restart PostMate after changing a launch variable. Leave the exception unset for normal use; trust a private CA with `NODE_EXTRA_CA_CERTS` instead.
+Under **TLS Certificate Verification**, choose **Verify** to require verification even if `NODE_TLS_REJECT_UNAUTHORIZED` is `0` at launch, or **Inherit launch environment** to use the launch setting. **Do not verify (local development only)** skips certificate and hostname verification for No Auth, Bearer Token, Basic Auth, and header API key calls. An impersonated server could capture credentials, so use disposable test credentials and synthetic data only. OAuth 2.0 and Digest always verify the API; OAuth also verifies the token endpoint. Neither setting can be passed to `http_request`.
 
 ## Send an HTTP request
 
@@ -75,7 +79,7 @@ To attach a saved credential, set `credentialAlias` to its non-secret alias, for
 
 `http_request` does not follow redirects or manage cookies. The only automatic follow-up is one Digest read after a usable `401` challenge; both exchanges share the same timeout (30 seconds by default). It returns allowlisted header values (`Content-Type`, `Retry-After`, and `Date` by default). Turn off header visibility in the panel to omit all values for new calls, or pass `returnResponseHeaderValues: false` for a single call. `Set-Cookie` values are always omitted, as are `WWW-Authenticate` and `Authentication-Info` values on Digest calls. Results report effective limits and the header policy.
 
-The HTTP body limit applies separately to the encoded request body and to the response body after decompression. It defaults to 10 MiB and can be set from 1 byte to 16 MiB; `maxResponseBodyBytes` can only lower the response limit for a single call. The [fixed MCP input budget](spec/202_spec-design-local-settings-ui.md#stable-mcp-tool-discovery) also accounts for JSON and Base64 overhead. The host may enforce a lower limit.
+The HTTP body limit applies separately to the encoded request body and to the response body after decompression. The built-in default is 1 MiB (1,048,576 bytes). Explicitly saved limits stay unchanged and can range from 1 byte to 16 MiB; `maxResponseBodyBytes` can only lower the response limit for a single call. The [fixed MCP input budget](spec/202_spec-design-local-settings-ui.md#stable-mcp-tool-discovery) also accounts for JSON and Base64 overhead. The host may enforce a lower limit.
 
 ### Understand an error
 

@@ -50,13 +50,13 @@ export function oauthCredentialLiterals(profile) {
   return literals;
 }
 
-async function exchange(profile, grant, signal, allowDestination) {
+async function exchange(profile, grant, signal, allowDestination, extraCaPath) {
   const start = performance.now();
   const { headers, wire } = tokenRequest(profile, grant);
   const response = await readHttp(profile.tokenUrl, {
     headers, timeoutMs: maxExchangeMs, maxResponseBodyBytes: tokenBodyLimit, returnResponseHeaderValues: false,
   }, signal, wire, allowDestination, {
-    requireHttps: true, verifyTls: true, matchesCredential: () => false, maxWireBodyBytes: tokenBodyLimit,
+    requireHttps: true, verifyTls: true, extraCaPath, matchesCredential: () => false, maxWireBodyBytes: tokenBodyLimit,
   });
   if (response.code !== 200 || response.failure || response.body === null) return;
   const data = JSON.parse(response.body);
@@ -170,7 +170,7 @@ export function oauthSessions(store, allowDestination, allowEndpoint) {
           if (!currentProfile(current) || !active()) return false;
           const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(current.settings.timeoutMs)]);
           const token = await exchange(profile, { grant_type: "authorization_code", code,
-            redirect_uri: profile.callbackUrl, code_verifier: verifier }, signal, allowDestination);
+            redirect_uri: profile.callbackUrl, code_verifier: verifier }, signal, allowDestination, current.settings.tlsExtraCaCerts);
           if (!token || !currentProfile(await waitFor(store.read(), signal)) || !active() || !usable(token, true)) return false;
           const flight = entry.flight;
           entry.flight = undefined;
@@ -235,7 +235,7 @@ export function oauthSessions(store, allowDestination, allowEndpoint) {
           entry.flight = flight;
           current.promise = (async () => {
             try {
-              const token = await exchange(profile, grant, controller.signal, allowDestination);
+              const token = await exchange(profile, grant, controller.signal, allowDestination, snapshot.settings.tlsExtraCaCerts);
               if (controller.signal.aborted || closed || entries.get(name) !== entry || entry.flight !== current ||
                 revisionAt(await waitFor(store.read(), controller.signal), name) !== revision) return "credential_unusable";
               if (controller.signal.aborted || entry.flight !== current) return "credential_unusable";

@@ -1,3 +1,4 @@
+import { FieldHelp } from "./settings-layout";
 import type { Issue } from "./settings-section";
 
 export const grantNames = { oauthAuthorizationCode: "Authorization Code", oauthClientCredentials: "Client Credentials",
@@ -51,10 +52,26 @@ export const profileFieldId = (key: string) => `profile-${key}`;
 export function ProfileFields({ draft, editing, disabled, issue, change }: {
   draft: Draft; editing: boolean; disabled: boolean; issue: Issue | null; change: (draft: Draft) => void;
 }) {
+  const hints: Partial<Record<string, string>> = {
+    alias: editing ? "This name identifies the saved profile and cannot be changed here."
+      : "Choose a short name your AI agent can use to select this profile. Use 1–64 lowercase letters, digits, or hyphens. Start with a letter.",
+    origin: "PostMate uses this profile only for API requests to this HTTPS server. Enter the server name and port, if specified, without a path. Example: https://api.example.com.",
+    headerName: "Enter the header name your API expects for its key, such as X-API-Key. Enter the key itself on the confirmation screen.",
+    authorizationUrl: "Enter the HTTPS address your provider gives you for the browser sign-in step. Do not include passwords, tokens, or secrets in the address.",
+    tokenUrl: "Enter the HTTPS address your provider gives you for obtaining access tokens. Do not include passwords, tokens, or secrets in the address.",
+    callbackUrl: "After sign-in, the provider sends your browser back to this address on your computer. Use the exact address registered with your provider.",
+    scope: "Enter the permissions your provider asks for, separated by spaces. Leave blank if no permissions need to be specified.",
+    stateContext: "Optional note kept in this profile. It is not sent to the sign-in provider. Do not enter secrets here.",
+  };
+  function fieldLabel(key: string, title: string) {
+    const label = <label htmlFor={profileFieldId(key)}>{title}</label>;
+    return hints[key] ? <FieldHelp title={title} id={`${profileFieldId(key)}-hint`} help={hints[key]}>{label}</FieldHelp> : label;
+  }
   function attrs(key: string) {
     const id = profileFieldId(key);
     const invalid = issue?.field === key;
-    return { id, "aria-invalid": invalid, "aria-describedby": invalid ? `${id}-error` : undefined };
+    const describedBy = [hints[key] && `${id}-hint`, invalid && `${id}-error`].filter(Boolean).join(" ");
+    return { id, "aria-invalid": invalid, "aria-describedby": describedBy || undefined };
   }
   const error = (key: string) => issue?.field === key && <p id={`${profileFieldId(key)}-error`} role="alert" className="pm-field-error">{issue.message}</p>;
   const mode = draft.mode;
@@ -63,10 +80,9 @@ export function ProfileFields({ draft, editing, disabled, issue, change }: {
   const switchMode = (mode: Mode) => change(profileDraft(draft.alias, mode, draft));
 
   return <>
-    <label htmlFor={profileFieldId("alias")}>Alias</label>
+    {fieldLabel("alias", "Alias")}
     <input {...attrs("alias")} autoComplete="off" spellCheck={false} maxLength={64} readOnly={editing || disabled}
       value={draft.alias} onChange={event => change({ ...draft, alias: event.target.value })} />
-    <p className="pm-muted">{editing ? "The alias is fixed when editing." : "Use 1–64 lowercase letters, digits or hyphens, starting with a letter."}</p>
     {error("alias")}
     <div className="pm-policy-field">
       <label htmlFor={profileFieldId("mode")}>Mode</label>
@@ -86,15 +102,13 @@ export function ProfileFields({ draft, editing, disabled, issue, change }: {
         <label className="pm-checkbox" htmlFor={profileFieldId(key)}><input {...attrs(key)} type="checkbox" disabled={disabled}
           checked={draft[key] === "true"} onChange={event => change({ ...draft, [key]: String(event.target.checked) })} />{labels[key]}</label>
       </> : <>
-        <label htmlFor={profileFieldId(key)}>{labels[key]}</label>
+        {fieldLabel(key, labels[key])}
         {key === "clientAuth" ? <select {...attrs(key)} disabled={disabled} value={draft[key] ?? ""}
           onChange={event => change({ ...draft, [key]: event.target.value })}>
           {mode !== "oauthClientCredentials" && <><option value="">Automatic (public without a Client Secret)</option><option value="none">Public client (none)</option></>}
           <option>client_secret_basic</option><option>client_secret_post</option>
         </select> : <input {...attrs(key)} autoComplete="off" spellCheck={false} readOnly={disabled} value={draft[key] ?? ""}
           placeholder={placeholders[key]} onChange={event => change({ ...draft, [key]: event.target.value })} />}
-        {key === "stateContext" && <p className="pm-muted">Optional local context only. PostMate generates fresh protocol state for every sign-in. Do not enter secrets here.</p>}
-        {key === "tokenUrl" && <p className="pm-muted">Use the exact HTTPS provider URL. Do not put secrets in provider URLs.</p>}
       </>}{error(key)}
     </div>)}
     {mode === "oauthAuthorizationCode" && <label className="pm-checkbox"><input type="checkbox" checked disabled /> Use PKCE (S256)</label>}
@@ -136,15 +150,18 @@ export function CredentialInputs({ metadata, disabled }: { metadata: Metadata; d
   const legacy = mode === "oauthPasswordCredentials";
   const pair = mode === "basic" || mode === "digest";
   const label = mode === "bearer" ? "Token" : isOAuth(mode) ? "Client Secret" : "API key";
-  const input = (name: string, title: string, required: boolean, type = "password") => <div className="pm-policy-field">
-    <label htmlFor={`confirm-${name}`}>{title}</label>
-    <input id={`confirm-${name}`} name={name} type={type} autoComplete={type === "password" ? "new-password" : "off"}
-      spellCheck={false} readOnly={disabled} required={required} maxLength={8192} />
-  </div>;
+  const input = (name: string, title: string, required: boolean, type = "password") => {
+    const id = `confirm-${name}`;
+    const label = <label htmlFor={id}>{title}</label>;
+    const hint = isOAuth(mode) && name === "value" && !required ? `${id}-hint` : undefined;
+    return <div className="pm-policy-field">
+      {hint ? <FieldHelp title={title} id={hint} help="Leave blank only if your provider does not require a Client Secret. PostMate will not reuse a previously saved secret.">{label}</FieldHelp> : label}
+      <input id={id} name={name} type={type} autoComplete={type === "password" ? "new-password" : "off"}
+        aria-describedby={hint} spellCheck={false} readOnly={disabled} required={required} maxLength={8192} />
+    </div>;
+  };
   return <>
     {(pair || legacy) && <>{input("username", "Username", true, "text")}{input(pair ? "value" : "password", "Password", true)}</>}
     {!pair && metadata.clientAuth !== "none" && input("value", label, mode !== "oauthAuthorizationCode" && !legacy || !!metadata.clientAuth)}
-    {isOAuth(mode) && metadata.clientAuth === undefined && mode !== "oauthClientCredentials" &&
-      <p className="pm-muted">A blank Client Secret creates a public client. It does not keep the previous secret.</p>}
   </>;
 }

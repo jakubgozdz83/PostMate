@@ -1,12 +1,14 @@
 import { z } from "zod";
 import { isValidHttpHeader, loopbackCallbackTarget, parseReadEndpoint, urlQueryKeys } from "./node-runtime.mjs";
 import { timeoutMs } from "./read-config.js";
+import { maxResponseHeaderNameLength, maxResponseHeaderNames, protectedResponseHeaders, responseHeaderNamePattern } from "./response-header-policy.js";
+import { localCaPath } from "./tls-settings.mjs";
 
-export const defaultHttpBodyBytes = 10_485_760;
+export const defaultHttpBodyBytes = 1_048_576;
 export const maxHttpBodyBytes = 16_777_216;
 export const bodyBytes = z.number().int().min(1).max(maxHttpBodyBytes);
 export const defaultAllowedResponseHeaders = ["content-type", "retry-after", "date"] as const;
-export const protectedResponseHeaders = new Set(["set-cookie"]);
+export { protectedResponseHeaders };
 export const alias = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
 const endpoint = z.string().max(8_192).transform((raw, ctx) => {
   const url = !raw.includes("?") && parseReadEndpoint(raw);
@@ -92,13 +94,19 @@ export const ordinarySettings = z.strictObject({
   timeoutMs: timeoutMs.default(30_000),
   httpBodyLimitBytes: bodyBytes.default(defaultHttpBodyBytes),
   returnResponseHeaderValues: z.boolean().default(true),
-  allowedResponseHeaders: z.array(z.string().max(256).transform((name) => name.trim().toLowerCase())
-    .pipe(z.string().regex(/^[!#$%&'+.^_`|~0-9a-z-]+$/))).max(256)
+  allowedResponseHeaders: z.array(z.string().max(maxResponseHeaderNameLength).transform((name) => name.trim().toLowerCase())
+    .pipe(z.string().regex(responseHeaderNamePattern))).max(maxResponseHeaderNames)
     .default([...defaultAllowedResponseHeaders])
     .transform((names) => [...new Set(names.filter((name) => !protectedResponseHeaders.has(name)))]),
 });
 
+export const tlsSettings = z.strictObject({
+  tlsExtraCaCerts: z.string().refine(localCaPath).optional(),
+  tlsRejectUnauthorized: z.boolean().optional(),
+});
+
 export const settingsSchema = ordinarySettings.extend({
+  ...tlsSettings.shape,
   credentials: z.record(alias, credential).default({})
     .refine((profiles) => Object.keys(profiles).length <= 64 && distinctOAuthCallbacks(Object.values(profiles))),
 });

@@ -2,10 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 export type Issue = { message: string; field?: string; reload?: boolean };
 type Review<Value> = { previous: Value; proposed: Value; ticket: string };
-type Config<State, Value, Draft extends Record<string, string>> = {
+type Config<State, Value, Draft> = {
   route: string;
   toDraft: (state: State) => Draft;
   fromReview: (value: Value) => Draft;
+  toFields: (draft: Draft) => Record<string, string>;
   validate?: (draft: Draft) => Issue | undefined;
 };
 
@@ -23,7 +24,7 @@ export async function request<T>(path: string, fields?: Record<string, string>, 
   return data;
 }
 
-export function useSettingsSection<State, Value, Draft extends Record<string, string>>(config: Config<State, Value, Draft>) {
+export function useSettingsSection<State, Value, Draft>(config: Config<State, Value, Draft>) {
   const [saved, setSaved] = useState<(State & { ticket: string }) | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [review, setReview] = useState<Review<Value> | null>(null);
@@ -65,7 +66,7 @@ export function useSettingsSection<State, Value, Draft extends Record<string, st
     return () => controller.abort();
   }, [reload]);
 
-  function change(key: keyof Draft, value: string) {
+  function change<Key extends keyof Draft>(key: Key, value: Draft[Key]) {
     if (!draft) return;
     setDraft({ ...draft, [key]: value });
     if (issue && !issue.reload) setIssue(null);
@@ -90,7 +91,7 @@ export function useSettingsSection<State, Value, Draft extends Record<string, st
     setBusy("reviewing");
     setIssue(null);
     try {
-      const reviewed = await request<Review<Value>>(`${config.route}/review`, { ...draft, ticket: saved.ticket });
+      const reviewed = await request<Review<Value>>(`${config.route}/review`, { ...config.toFields(draft), ticket: saved.ticket });
       setDraft(config.fromReview(reviewed.proposed));
       setReview(reviewed);
     } catch (error) {

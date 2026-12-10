@@ -23,13 +23,13 @@ export function digestRequests(store: ReturnType<typeof settingsStore>, allowDes
 
   async function request(name: string, revision: string | undefined, profile: DigestProfile, endpoint: string,
     options: Parameters<typeof readHttp>[1], signal: Parameters<typeof readHttp>[2], wire: Parameters<typeof readHttp>[3],
-    redact: (literals: string[]) => CredentialRedaction | undefined) {
+    redact: (literals: string[]) => CredentialRedaction | undefined, extraCaPath: string | undefined) {
     let redaction = redact([]);
     if (!revision) return { response: "credential_unusable" as const, redaction };
     const start = monotonicNow();
     const expiresAt = start + options.timeoutMs;
     const origin = profile.origin; // The caller has checked the endpoint's exact HTTPS origin.
-    const policy = { verifyTls: true, requireHttps: true, expiresAt };
+    const policy = { verifyTls: true, requireHttps: true, extraCaPath, expiresAt };
     const previous = states.get(name);
     const state = previous?.revision === revision ? previous : { revision, nonces: new Map<string, Counter>() };
     states.set(name, state);

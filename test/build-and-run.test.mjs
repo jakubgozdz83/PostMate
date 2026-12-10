@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import * as tlsRuntime from "node:tls";
 import { createSecureContext } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
@@ -79,7 +80,7 @@ function launchPostMate({ env = {}, cwd, entrypoint = entry, envFile, beforeClea
 
 const retiredTool = "prototype_http_get";
 const httpToolName = "http_request";
-const linkToolName = "get_settings_ui_url";
+const linkToolName = "settings";
 const limitTime = { timeout: 10_000 };
 const modernMeta = {
   "io.modelcontextprotocol/protocolVersion": modernProtocolVersion,
@@ -270,7 +271,7 @@ const formTicket = async (response) => {
   return match[1];
 };
 const ordinaryForm = (values = {}) => ({
-  kind: "settings", endpoint: "", timeoutMs: "30000", httpBodyLimitBytes: "10485760",
+  kind: "settings", endpoint: "", timeoutMs: "30000", httpBodyLimitBytes: "1048576",
   returnResponseHeaderValues: "true", allowedResponseHeaders: "content-type, retry-after, date", ...values,
 });
 async function review(url, fields) {
@@ -287,7 +288,7 @@ async function saveOrdinary(url, values) {
 
 test("settings validate limits, endpoint syntax and protected header policy without probing an API", () => {
   assert.deepEqual(settingsSchema.parse({}), {
-    timeoutMs: 30_000, httpBodyLimitBytes: 10_485_760, returnResponseHeaderValues: true,
+    timeoutMs: 30_000, httpBodyLimitBytes: 1_048_576, returnResponseHeaderValues: true,
     allowedResponseHeaders: ["content-type", "retry-after", "date"], credentials: {},
   });
   assert.deepEqual(settingsSchema.parse({ httpBodyLimitBytes: 16_777_216,
@@ -557,7 +558,7 @@ async function manualPanel(build, nodeArgs = []) {
   return { url, closed };
 }
 
-test("the local panel serves browser-ready Connection, HTTP Policies and Credential Profiles alongside classic settings", limitTime, async (t) => {
+test("the local panel serves browser-ready Connection, HTTP Policies, Credential Profiles and TLS alongside classic settings", limitTime, async (t) => {
   const build = await isolatedBuild(t);
   const { url } = await manualPanel(build);
   const page = await fetch(url);
@@ -567,7 +568,7 @@ test("the local panel serves browser-ready Connection, HTTP Policies and Credent
   assert.match(html, /id="connection-root"/);
   assert.match(html, /<script type="module" src="\/panel-assets\/connection\.js"><\/script>/);
   assert.match(html, /href="\/panel-assets\/connection\.css"/);
-  const [script, style, classic, policies, profiles] = await Promise.all(["panel-assets/connection.js", "panel-assets/connection.css", "classic", "http-policies", "credential-profiles"]
+  const [script, style, classic, policies, profiles, tls] = await Promise.all(["panel-assets/connection.js", "panel-assets/connection.css", "classic", "http-policies", "credential-profiles", "tls"]
     .map((path) => fetch(new URL(path, url))));
   assert.equal(script.status, 200);
   assert.match(script.headers.get("content-type"), /^text\/javascript/);
@@ -577,14 +578,17 @@ test("the local panel serves browser-ready Connection, HTTP Policies and Credent
   assert.equal(style.status, 200);
   assert.match(style.headers.get("content-type"), /^text\/css/);
   assert.match(await style.text(), /\.pm-shell/);
-  for (const section of [policies, profiles]) {
+  for (const section of [policies, profiles, tls]) {
     assert.equal(section.status, 200);
     assert.equal(section.headers.get("content-security-policy"), page.headers.get("content-security-policy"));
     assert.match(await section.text(), /<script type="module" src="\/panel-assets\/connection\.js"><\/script>/);
   }
   assert.equal(classic.status, 200);
   assert.doesNotMatch(classic.headers.get("content-security-policy"), /script-src/);
-  assert.match(await classic.clone().text(), /id="credential-profiles"/);
+  const classicHtml = await classic.clone().text();
+  assert.match(classicHtml, /id="credential-profiles"/);
+  assert.match(classicHtml, /Built-in HTTP body limit: 1,048,576 bytes \(1 MiB\)/);
+  assert.match(classicHtml, /Share allowlisted response header values with the AI agent/);
   await formTicket(classic);
 });
 
@@ -764,9 +768,36 @@ test("Connection reviews, confirms and clears endpoints without probing the API 
   assert.equal(await second.finish(), "");
 });
 
+test("HTTP Policies suggests registered and custom headers without offering duplicates or protected names", async () => {
+  // Compile the browser's pure selection logic without a browser or a separate test loader.
+  const ts = await import("typescript");
+  const policy = new URL("../dist/response-header-policy.js", import.meta.url).href;
+  const source = await readFile(new URL("../panel/response-header-options.ts", import.meta.url), "utf8");
+  const { outputText } = ts.transpileModule(source.replace("../src/response-header-policy.js", policy), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  });
+  const { headerSuggestions, headerListIssue } = await import(`data:text/javascript,${encodeURIComponent(outputText)}`);
+  const catalog = headerSuggestions("", []);
+  assert.ok(catalog.length >= 250);
+  assert.equal(new Set(catalog.map(({ name }) => name)).size, catalog.length);
+  assert.ok(catalog.some(({ label }) => label === "Content-Digest"));
+  assert.ok(catalog.some(({ label }) => label === "Sec-Fetch-Storage-Access"));
+  assert.equal(headerSuggestions("CONTENT-", ["Content-Type"]).some(({ name }) => name === "content-type"), false);
+  assert.equal(headerSuggestions("CoNtEnT-DiG", [])[0].name, "content-digest");
+  assert.deepEqual(headerSuggestions(" X-Custom-Fixture ", []), [{ name: "x-custom-fixture", label: "Use custom header: X-Custom-Fixture" }]);
+  assert.deepEqual(headerSuggestions("set-cookie", []).map(({ name }) => name), ["set-cookie2"]);
+  for (const invalid of ["bad name", "x-a,x-b", "set-cookie", "X-Custom-Fixture", ""]) {
+    assert.equal(headerListIssue(["x-custom-fixture", invalid]).index, 1);
+  }
+  assert.equal(headerListIssue(["  X-Custom-Fixture  ", "content-type"]), undefined);
+  assert.equal(headerListIssue([]), undefined);
+});
+
 test("HTTP Policies confirms only reviewed values, preserves the endpoint and supplies defaults to both MCP revisions", limitTime, async (t) => {
   const build = await isolatedBuild(t);
   const api = await fixture(t, (req, res) => {
+    res.setHeader("X-Custom-Fixture", "visible-fixture");
+    res.setHeader("Set-Cookie", "session=synthetic-fixture");
     res.setHeader("Content-Type", "text/plain");
     res.end(req.url);
   });
@@ -783,7 +814,7 @@ test("HTTP Policies confirms only reviewed values, preserves the endpoint and su
   };
   const original = await getState(url);
   const { ticket, defaults, limits, ...saved } = original;
-  assert.deepEqual(saved, { timeoutMs: 30_000, httpBodyLimitBytes: 10_485_760, returnResponseHeaderValues: true,
+  assert.deepEqual(saved, { timeoutMs: 30_000, httpBodyLimitBytes: 1_048_576, returnResponseHeaderValues: true,
     allowedResponseHeaders: ["content-type", "retry-after", "date"] });
   assert.deepEqual(defaults, saved);
   assert.deepEqual(limits, { timeoutMs: [1, 1_800_000], httpBodyLimitBytes: [1, 16_777_216] });
@@ -832,6 +863,17 @@ test("HTTP Policies confirms only reviewed values, preserves the endpoint and su
     assert.equal(override.headerPolicy.valuesEnabled, true);
     assert.deepEqual(override.headerPolicy.allowedNames, []);
   }
+  const custom = await review(standalone, persisted.ticket, { ...form, returnResponseHeaderValues: true,
+    allowedResponseHeaders: "Content-Type,X-Custom-Fixture,x-custom-fixture,SET-COOKIE" });
+  assert.equal(custom.status, 200);
+  const customReview = await custom.json();
+  assert.deepEqual(customReview.previous.allowedResponseHeaders, []);
+  assert.deepEqual(customReview.proposed.allowedResponseHeaders, ["content-type", "x-custom-fixture"]);
+  assert.equal((await confirm(standalone, customReview.ticket)).status, 200);
+  assert.deepEqual((await getState(url)).allowedResponseHeaders, ["content-type", "x-custom-fixture"]);
+  const withCustom = readResult(await first.call());
+  assert.equal(withCustom.headers["x-custom-fixture"], "visible-fixture");
+  assert.equal(withCustom.headers["set-cookie"].reason, "protected_header");
   assert.equal(await first.finish(), "");
   assert.equal(await second.finish(), "");
 });
@@ -2105,7 +2147,7 @@ test("startup creates entry-relative settings and ignores both process configura
   await writeFile(envFile, `POSTMATE_READ_URL=${http.url}/ignored\nPOSTMATE_HTTP_MAX_BODY_BYTES=1\n`);
   const first = await openServer(t, { ...build, envFile, env: { POSTMATE_READ_URL: `${http.url}/env` } });
   const empty = readResult(await first.call(), "endpoint_not_configured");
-  assert.equal(empty.bodyPolicy.limitBytes, 10_485_760);
+  assert.equal(empty.bodyPolicy.limitBytes, defaultHttpBodyLimit);
   assert.equal(JSON.parse(await readFile(settingsPath(build), "utf8")).endpoint, undefined);
   assert.deepEqual(await readdir(build.cwd), [".env"]);
   assert.deepEqual(http.requests, []);
@@ -2126,7 +2168,7 @@ test("blocked local-data leaves MCP discoverable without overwriting data or ech
   const data = readResult(await client.call(), "settings_unavailable");
   assertAbsentResponse(data);
   assert.equal(data.responseTimeMs, null);
-  assert.equal(data.bodyPolicy.limitBytes, 10_485_760);
+  assert.equal(data.bodyPolicy.limitBytes, defaultHttpBodyLimit);
   assert.equal((await client.call({}, linkToolName)).result.isError, true);
   assert.equal(await client.finish(), "PostMate: Settings could not be read or recovered.");
   assert.equal(await readFile(build.storage, "utf8"), "do not overwrite");
@@ -2145,7 +2187,9 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
     if (revision === modernProtocolVersion) assertCacheableResult(listed, "tools/list");
     assert.deepEqual(listed.tools.map(({ name }) => name), [httpToolName, linkToolName]);
     const tool = listed.tools.find(({ name }) => name === httpToolName);
-    assert.match(tool.description, /get_settings_ui_url/);
+    assert.match(tool.description, /call settings and share the returned local link/);
+    const url = await panelUrl(client);
+    assert.equal((await fetch(new URL("health", url))).status, 200);
     const schema = tool.inputSchema;
     assert.equal(schema.type, "object");
     assert.equal(schema.additionalProperties, false);
@@ -2156,7 +2200,7 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
       const data = readResult(await client.call(input));
       assert.equal(data.code, 200);
       assert.equal(data.body, body);
-      assert.equal(data.bodyPolicy.limitBytes, 10_485_760);
+      assert.equal(data.bodyPolicy.limitBytes, defaultHttpBodyLimit);
       assert.equal(data.responseTimeoutPolicy.limitMs, 30_000);
     }
 
@@ -2168,12 +2212,12 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
       assertAbsentResponse(data);
       assert.equal(data.responseTimeMs, null);
       assert.equal(data.responseTimeoutPolicy.limitMs, 30_000);
-      assert.equal(data.bodyPolicy.limitBytes, 10_485_760);
+      assert.equal(data.bodyPolicy.limitBytes, defaultHttpBodyLimit);
       assert.equal(data.headerPolicy.valuesEnabled, true);
       assert.equal(data.error.message, "Invalid arguments for http_request. Check the tool input schema.");
     }
     for (const fields of [{ arguments: {} }, { name: httpToolName, arguments: [] }, { name: httpToolName, arguments: null },
-      { name: httpToolName, arguments: 1 }, { name: retiredTool, arguments: {} }]) {
+      { name: httpToolName, arguments: 1 }, { name: retiredTool, arguments: {} }, { name: "get_settings_ui_url", arguments: {} }]) {
       const response = await client.request("tools/call", fields);
       assert.equal(response.result, undefined);
       assert.equal(response.error?.code, -32602);
@@ -2308,7 +2352,7 @@ test("per-call body limit may only be lowered; timeout may be raised", limitTime
   assert.equal(expanded.bodyPolicy.limitBytes, 2_097_152);
   assertAbsentResponse(expanded);
   assert.equal(expanded.responseTimeoutPolicy.limitMs, 45_000);
-  assert.match(expanded.bodyPolicy.hint, /httpBodyLimitBytes.*10485760.*maxResponseBodyBytes/);
+  assert.match(expanded.bodyPolicy.hint, /httpBodyLimitBytes.*1048576 bytes \(1 MiB\).*maxResponseBodyBytes/);
   assert.match(expanded.responseTimeoutPolicy.hint, /timeoutMs.*1800000/);
   assert.equal(await client.finish(), "");
 
@@ -2548,7 +2592,7 @@ test("3xx responses are final and do not trigger a second HTTP request", limitTi
 
 const httpMethods = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
 const bodyMethods = ["POST", "PUT", "PATCH"];
-const defaultHttpBodyLimit = 10 * 1024 * 1024;
+const defaultHttpBodyLimit = 1024 * 1024;
 const rawBody = (data, encoding = "utf8") => ({ type: "raw", encoding, data });
 
 async function requestBytes(req) {
@@ -2882,7 +2926,7 @@ test("http_request measures decompressed responses and keeps request and respons
     assert.deepEqual(received, Buffer.from(body.data));
     assert.equal(data.bodyPolicy.limitBytes, maxResponseBodyBytes ?? limit);
     assert.equal(data.body, response.slice(0, maxResponseBodyBytes ?? limit));
-    assert.match(data.bodyPolicy.hint, /httpBodyLimitBytes.*10 MiB.*maxResponseBodyBytes can only lower/);
+    assert.match(data.bodyPolicy.hint, /httpBodyLimitBytes.*1 MiB.*maxResponseBodyBytes can only lower/);
   }
   assertInvalidHttp(await httpCall(client, { method: "GET", maxResponseBodyBytes: limit + 1 }, "invalid_arguments"), { limit });
   assert.equal(http.requests.length, 14);
@@ -2890,7 +2934,7 @@ test("http_request measures decompressed responses and keeps request and respons
   assert.equal(await client.finish(), "");
 });
 
-test("http_request enforces the 10 MiB default on decoded uploads and GET/POST responses", { timeout: 25_000 }, async (t) => {
+test("http_request enforces the 1 MiB default on decoded uploads and GET/POST responses", { timeout: 25_000 }, async (t) => {
   const limit = defaultHttpBodyLimit;
   const text = "a".repeat(limit);
   const full = Buffer.from(text);
@@ -2910,9 +2954,9 @@ test("http_request enforces the 10 MiB default on decoded uploads and GET/POST r
     const body = method === "POST" ? rawBody(full.toString("base64"), "base64") : undefined;
     const data = await httpCall(client, { method, body });
     assert.equal(data.bodyPolicy.limitBytes, limit);
-    assert.ok(data.body === text, "Expected exactly 10 MiB of response text");
+    assert.ok(data.body === text, "Expected exactly 1 MiB of response text");
     if (body) {
-      assert.ok(full.equals(upload), "Expected exactly 10 MiB of decoded request bytes");
+      assert.ok(full.equals(upload), "Expected exactly 1 MiB of decoded request bytes");
       assert.equal(lengthHeader, String(limit));
     }
     const limited = await httpCall(client, { method, query: [["extra", "1"]] }, "body_limit_exceeded");
@@ -2999,8 +3043,10 @@ test("http_request cancels an in-progress upload or response read without sendin
     if (req.method === "GET") res.writeHead(200, { "Content-Type": "text/plain" }).write("stalled response");
     started.resolve(req);
   });
-  const client = await openHttpServer(t, { url: http.url });
-  for (const [id, args] of [[901, { method: "GET" }], [902, { method: "POST", body: rawBody("a".repeat(defaultHttpBodyLimit)) }]]) {
+  const limit = 10 * 1024 * 1024; // Keep the upload larger than the loopback socket buffers.
+  const client = await openHttpServer(t, { url: http.url, limit });
+  const body = rawBody("a".repeat(limit));
+  for (const [id, args] of [[901, { method: "GET" }], [902, { method: "POST", body }]]) {
     started = Promise.withResolvers();
     closed = Promise.withResolvers();
     client.sendCall(id, { ...args, timeoutMs: 60_000 }, httpToolName);
@@ -3013,7 +3059,7 @@ test("http_request cancels an in-progress upload or response read without sendin
   }
   started = Promise.withResolvers();
   closed = Promise.withResolvers();
-  client.sendCall(903, { method: "POST", body: rawBody("a".repeat(defaultHttpBodyLimit)), timeoutMs: 60_000 }, httpToolName);
+  client.sendCall(903, { method: "POST", body, timeoutMs: 60_000 }, httpToolName);
   const req = await started.promise;
   assert.equal(req.complete, false);
   const finishing = client.finish();
@@ -3037,8 +3083,9 @@ test("http_request returns early final responses without waiting for a stalled u
       req.socket.end(text);
     } else req.socket.write(`${headers}Content-Length: ${text.length}\r\n\r\n${text}`);
   });
-  const client = await openHttpServer(t, { url: http.url });
-  const body = rawBody("a".repeat(defaultHttpBodyLimit));
+  const limit = 10 * 1024 * 1024; // Keep the upload larger than the loopback socket buffers.
+  const client = await openHttpServer(t, { url: http.url, limit });
+  const body = rawBody("a".repeat(limit));
   for (const partial of [false, true]) {
     truncated = partial;
     const data = await httpCall(client, { method: "POST", body, timeoutMs: 60_000 }, partial ? "response_read_failed" : null);
@@ -3286,6 +3333,90 @@ test("reads omit incomplete bodies and fields whose literal would survive redact
   assert.equal(await client.finish(), "");
 });
 
+async function tlsState(panel) {
+  const response = await fetch(new URL("tls/state", panel));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  return response.json();
+}
+
+async function reviewTls(panel, tlsExtraCaCerts = "", tlsRejectUnauthorized = "") {
+  return postForm(panel, "tls/review", { ticket: (await tlsState(panel)).ticket, tlsExtraCaCerts, tlsRejectUnauthorized });
+}
+
+test("TLS panel overrides the launch CA without a restart, preserves settings on classic saves, and fails closed", {
+  ...limitTime, skip: typeof tlsRuntime.getCACertificates !== "function",
+}, async (t) => {
+  const launchTls = localhostCertificate();
+  const savedTls = localhostCertificate();
+  const old = await fixture(t, (_req, res) => res.end("launch CA"), launchTls);
+  const next = await fixture(t, (_req, res) => res.end("panel CA"), savedTls);
+  const build = await isolatedBuild(t);
+  const env = await trustCertificate(build, launchTls.cert);
+  const path = join(build.cwd, "panel-ca.pem");
+  await writeFile(path, savedTls.cert);
+  const client = await openServer(t, { ...build, env, settings: { endpoint: old.url } });
+  const legacy = await openServer(t, { ...build, env: { ...env, NODE_TLS_REJECT_UNAUTHORIZED: "0" } }, legacyProtocolVersion);
+  const panel = await panelUrl(client);
+  const { tlsExtraCaCerts, tlsRejectUnauthorized, canOverrideExtraCa } = await tlsState(panel);
+  assert.deepEqual([tlsExtraCaCerts, tlsRejectUnauthorized, canOverrideExtraCa], [null, null, true]);
+  assert.equal(readResult(await client.call()).body, "launch CA");
+  const missing = await reviewTls(panel, join(build.cwd, "missing.pem"), "1");
+  assert.equal(missing.status, 400);
+  assert.equal((await missing.json()).field, "tlsExtraCaCerts");
+  assert.equal((await reviewTls(panel, "relative.pem", "1")).status, 400);
+  assert.equal((await reviewTls(panel, path, "false")).status, 400);
+  const preview = await reviewTls(panel, path, "1");
+  assert.equal(preview.status, 200);
+  const { ticket, previous, proposed } = await preview.json();
+  assert.deepEqual(previous, { tlsExtraCaCerts: null, tlsRejectUnauthorized: null });
+  assert.deepEqual(proposed, { tlsExtraCaCerts: path, tlsRejectUnauthorized: true });
+  assert.deepEqual([old.connections(), next.connections()], [1, 0]);
+  assert.equal((await postForm(panel, "tls/save", { ticket })).status, 200);
+  assert.deepEqual([old.connections(), next.connections()], [1, 0], "Review and save must not probe either endpoint");
+  for (const instance of [client, legacy]) assertAbsentResponse(readResult(await instance.call(), "tls_certificate_untrusted"));
+  await saveOrdinary(panel, { endpoint: next.url });
+  assert.equal((await tlsState(panel)).tlsExtraCaCerts, path);
+  assert.equal(readResult(await client.call()).body, "panel CA");
+  await writeFile(path, "not a certificate");
+  assertAbsentResponse(readResult(await client.call(), "tls_ca_file_invalid"));
+  assert.equal(next.requests.length, 1);
+  const clear = await reviewTls(panel);
+  assert.equal(clear.status, 200);
+  assert.equal((await postForm(panel, "tls/save", { ticket: (await clear.json()).ticket })).status, 200);
+  await saveOrdinary(panel, { endpoint: old.url });
+  assert.equal(readResult(await client.call()).body, "launch CA");
+  assert.equal((await tlsState(panel)).tlsRejectUnauthorized, null);
+});
+
+test("TLS panel verification overrides leave OAuth and Digest verification mandatory", limitTime, async (t) => {
+  const tls = localhostCertificate();
+  const provider = await fixture(t, (_req, res) => tokenJson(res), tls);
+  const api = await fixture(t, (_req, res) => res.end("fixture"), tls);
+  const build = await isolatedBuild(t);
+  const client = await openServer(t, { ...build, env: { NODE_TLS_REJECT_UNAUTHORIZED: "1" }, settings: { endpoint: api.url,
+    credentials: { service: oauthProfile(api.url, provider.url), "digest-api": { mode: "digest", origin: api.url, ...digestUser } } } });
+  const panel = await panelUrl(client);
+  const preview = await reviewTls(panel, "", "0");
+  assert.equal(preview.status, 200);
+  const { ticket, proposed } = await preview.json();
+  assert.equal(proposed.tlsRejectUnauthorized, false);
+  assert.equal((await postForm(panel, "tls/save", { ticket })).status, 200);
+  assert.equal(readResult(await client.call()).code, 200);
+  assertAbsentResponse(readResult(await client.call(digestAlias), "tls_certificate_untrusted"));
+  assertAbsentResponse(readResult(await client.call(oauthCall), "token_acquisition_failed"));
+  assert.deepEqual([api.requests.length, provider.requests.length], [1, 0]);
+  if ((await tlsState(panel)).canOverrideExtraCa) {
+    const { NODE_EXTRA_CA_CERTS: path } = await trustCertificate(build, tls.cert);
+    const ca = await reviewTls(panel, path, "0");
+    assert.equal(ca.status, 200);
+    assert.equal((await postForm(panel, "tls/save", { ticket: (await ca.json()).ticket })).status, 200);
+    assert.equal(readResult(await client.call(digestAlias)).code, 200);
+    assert.equal(readResult(await client.call(oauthCall)).code, 200);
+    assert.deepEqual([api.requests.length, provider.requests.length], [3, 1]);
+  }
+});
+
 test("managed credentials are sent only after HTTPS certificate and hostname verification", limitTime, async (t) => {
   const tls = localhostCertificate();
   const api = await fixture(t, (_req, res) => res.end("verified"), tls);
@@ -3296,7 +3427,7 @@ test("managed credentials are sent only after HTTPS certificate and hostname ver
   const unknownCa = readResult(await untrusted.call(alias), "tls_certificate_untrusted");
   assertAbsentResponse(unknownCa);
   assert.equal(unknownCa.error.causeCode, "DEPTH_ZERO_SELF_SIGNED_CERT");
-  assert.match(unknownCa.error.message, /NODE_EXTRA_CA_CERTS.*PEM.*restart PostMate/);
+  assert.match(unknownCa.error.message, /PEM.*Extra CA Certificates.*NODE_EXTRA_CA_CERTS.*restart PostMate/);
   assert.ok(unknownCa.responseTimeMs >= 0);
   assert.equal(await untrusted.finish(), "");
 

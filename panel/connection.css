@@ -37,7 +37,6 @@ body:has(#connection-root .pm-shell) { margin: 0; }
 }
 .pm-brand { display: inline-flex; gap: .7rem; align-items: center; font-weight: 760; font-size: 1.2rem; }
 .pm-mark { display: grid; place-items: center; inline-size: 2.125rem; aspect-ratio: 1; border-radius: .65rem; background: var(--accent); color: var(--accent-ink); }
-.pm-local { font-size: .875rem; color: var(--muted); }
 .pm-layout {
   margin: 0 auto;
   max-width: 72rem;
@@ -54,7 +53,6 @@ body:has(#connection-root .pm-shell) { margin: 0; }
 .pm-nav a[aria-current="page"] { background: var(--accent-soft); color: var(--accent); font-weight: 750; }
 .pm-content { display: grid; gap: 1rem; }
 .pm-content h1 { font-size: clamp(1.9rem, 5vw, 2.65rem); line-height: 1.15; letter-spacing: -.035em; }
-.pm-lead { color: var(--muted); margin-top: -.5rem !important; }
 .pm-card {
   display: grid;
   gap: .85rem;
@@ -65,13 +63,37 @@ body:has(#connection-root .pm-shell) { margin: 0; }
   box-shadow: 0 5px 20px #14273809;
 }
 .pm-card-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; }
+.pm-card-head h2 { flex: 1 1 13rem; min-inline-size: 0; }
 .pm-card h2 { font-size: 1.19rem; line-height: 1.3; }
+.pm-field-help { position: relative; display: flex; min-inline-size: 0; align-items: center; gap: .5rem; }
+.pm-field-help > :first-child { min-inline-size: 0; overflow-wrap: anywhere; }
+.pm-help-trigger { display: inline-flex; flex: none; align-self: flex-end; }
+.pm-help-button { inline-size: 1.5rem; block-size: 1.5rem; padding: 0; border: 1px solid var(--input-line); border-radius: 50%; color: var(--accent); background: var(--surface); font: 700 .85rem/1 system-ui, sans-serif; cursor: pointer; }
+.pm-help-button:hover, .pm-help-button:focus-visible { background: var(--accent-soft); }
+.pm-tooltip {
+  position: absolute;
+  inset-block-start: 100%;
+  inset-inline-start: 0;
+  z-index: 2;
+  inline-size: min(100%, 29rem);
+  padding: .75rem .9rem;
+  border: 1px solid var(--input-line);
+  border-radius: .5rem;
+  background: var(--surface);
+  color: var(--ink);
+  font: 400 .9375rem/1.55 "Segoe UI", system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  box-shadow: 0 6px 18px #0002;
+}
+.pm-tooltip > span { display: block; }
+.pm-tooltip > span + span { margin-top: .5rem; }
+.pm-tooltip code { font: .875em ui-monospace, Consolas, monospace; }
 .pm-status { display: inline-flex; gap: .4rem; align-items: center; color: var(--muted); background: var(--soft); padding: .2rem .65rem; border-radius: 999px; font: 650 .83rem/1.5 system-ui, sans-serif; }
 .pm-status::before { content: ""; inline-size: .45em; block-size: .45em; border-radius: 50%; background: currentColor; }
 .pm-status[data-ready="true"] { background: var(--accent-soft); color: var(--accent); }
 .pm-value, .pm-diff dd { font: .94rem/1.55 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
 .pm-snapshot .pm-value { background: var(--soft); border-radius: .5rem; padding: .65rem .8rem; }
-.pm-muted, .pm-help p, .pm-foot { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+.pm-muted, .pm-foot { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
 .pm-card label { font-weight: 650; }
 .pm-card input:not([type="checkbox"]), .pm-card textarea, .pm-card select {
   border: 1px solid var(--input-line);
@@ -87,10 +109,9 @@ body:has(#connection-root .pm-shell) { margin: 0; }
 .pm-card input::placeholder { color: var(--muted); opacity: 1; }
 .pm-card [aria-invalid="true"] { border-color: var(--error); }
 .pm-card textarea { resize: vertical; }
-.pm-policy-field, .pm-policy-values { display: grid; gap: .5rem; }
+.pm-policy-editor { display: grid; gap: 1rem; min-inline-size: 0; }
+.pm-policy-field { display: grid; gap: .5rem; min-inline-size: 0; }
 .pm-policy-field h3 { font-size: 1rem; }
-.pm-policy-values dt { font-weight: 650; }
-.pm-policy-values dd { overflow-wrap: anywhere; color: var(--muted); }
 .pm-checkbox { display: flex; align-items: flex-start; gap: .45rem; }
 .pm-checkbox input { accent-color: var(--accent); margin-top: .35em; }
 .pm-profile { display: grid; gap: .65rem; border-top: 1px solid var(--line); padding-top: .85rem; }
@@ -103,6 +124,19 @@ body:has(#connection-root .pm-shell) { margin: 0; }
 .pm-actions .pm-secondary, .pm-actions .pm-secondary:hover:not(:disabled) { background: var(--surface); color: var(--ink); border-color: var(--input-line); }
 .pm-actions .pm-secondary:hover:not(:disabled) { background: var(--soft); }
 .pm-actions button:disabled { background: var(--soft); color: var(--muted); cursor: default; }
+.pm-policy-editor > .pm-actions { align-items: center; }
+.pm-actions.pm-header-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+.pm-header-picker { position: relative; min-inline-size: 0; }
+.pm-header-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem; }
+.pm-header-control .pm-header-toggle { padding-inline: .65rem; }
+.pm-header-popup {
+  position: absolute; inset-inline: 0; z-index: 1; margin-top: .25rem; max-block-size: 14rem; overflow: auto;
+  border: 1px solid var(--input-line); border-radius: .5rem; background: var(--surface); box-shadow: 0 6px 18px #0002;
+}
+.pm-header-popup ul { margin: 0; padding: .25rem; list-style: none; }
+.pm-header-popup li, .pm-header-popup p { padding: .55rem .65rem; overflow-wrap: anywhere; }
+.pm-header-popup li { cursor: pointer; border-radius: .35rem; }
+.pm-header-popup li:hover, .pm-header-popup li[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); }
 .pm-message { padding: .8rem 1rem; border-radius: .65rem; overflow-wrap: anywhere; }
 .pm-success { color: var(--accent); background: var(--accent-soft); }
 .pm-error { color: var(--error); background: var(--error-bg); }
@@ -112,9 +146,6 @@ body:has(#connection-root .pm-shell) { margin: 0; }
 .pm-diff div { background: var(--soft); border-radius: .55rem; padding: .75rem; }
 .pm-diff .pm-proposed { background: var(--accent-soft); }
 .pm-diff dt { font-size: .84rem; font-weight: 700; margin-bottom: .3rem; }
-.pm-help { padding: .65rem .25rem; }
-.pm-help summary { color: var(--accent); font-weight: 650; cursor: pointer; min-height: 1.5rem; }
-.pm-help p { padding: .5rem 0 0; }
 .pm-foot { border-top: 1px solid var(--line); padding-top: .75rem; }
 
 @media (max-width: 48rem) {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CredentialInputs, LegacyGrantWarning, metadataFields, modeName, ProfileDiff, profileDraft, profileFieldId, ProfileFields } from "./profile-fields";
 import type { Draft, Metadata } from "./profile-fields";
-import { SaveFeedback, SettingsLayout } from "./settings-layout";
+import { CardHeading, SaveFeedback, SettingsLayout } from "./settings-layout";
 import { request, RequestFailure } from "./settings-section";
 import type { Issue } from "./settings-section";
 
@@ -116,7 +116,6 @@ export function CredentialProfiles() {
 
   const panelDirty = !!editor?.changed || !!review && review.kind !== "sign-in";
   return <SettingsLayout title="Credential Profiles" dirty={panelDirty} saving={busy === "saving"}>
-    <p className="pm-lead">Pass a saved alias as <code>credentialAlias</code> in <code>http_request</code>. Omit it to use No Auth; no profile is needed.</p>
     <SaveFeedback state={{ saved, issue, notice, busy, reload }} savedLabel={notice?.label ?? ""} message={message} settingsChange={notice?.settings} />
     {saved && (review ? review.kind === "sign-in" ? <form className="pm-card" method="post" action="/oauth" target="_blank" rel="noopener"
       aria-labelledby="profile-review" onSubmit={event => {
@@ -129,15 +128,15 @@ export function CredentialProfiles() {
           setNotice({ label: "Continue in the new tab, then return here and refresh session status.", warning: false, settings: false });
         }, 0);
       }}>
-      <h2 ref={heading} tabIndex={-1} id="profile-review">Review sign in: {review.alias}</h2>
+      <CardHeading title={`Review sign in: ${review.alias}`} id="profile-review" heading={heading} />
       <p className="pm-wrap">Authorize this profile at {review.provider} with the registered callback {review.callbackUrl}.</p>
       <p className="pm-muted">The session belongs to this MCP instance. Authorization opens in a new tab.</p>
       <input type="hidden" name="ticket" value={review.ticket} />
       <div className="pm-actions"><button disabled={locked}>Confirm and sign in</button><button type="button" className="pm-secondary" onClick={discard}>Cancel</button></div>
     </form> : <form className="pm-card" method="post" aria-labelledby="profile-review" aria-busy={busy === "saving"}
       onSubmit={event => { event.preventDefault(); confirm(event.currentTarget); }}>
-      <h2 ref={heading} tabIndex={-1} id="profile-review">{review.kind === "add" ? "Add profile" : review.kind === "edit" ? "Replace profile" :
-        review.kind === "remove" ? "Remove profile" : review.kind === "sign-out" ? "Sign out locally" : "Cancel sign-in"}: {review.alias}</h2>
+      <CardHeading id="profile-review" heading={heading} title={`${review.kind === "add" ? "Add profile" : review.kind === "edit" ? "Replace profile" :
+        review.kind === "remove" ? "Remove profile" : review.kind === "sign-out" ? "Sign out locally" : "Cancel sign-in"}: ${review.alias}`} />
       {(review.kind === "add" || review.kind === "edit") && <>
         <ProfileDiff previous={review.previous} proposed={review.proposed} />
         {review.proposed.mode === "oauthPasswordCredentials" && <LegacyGrantWarning />}
@@ -146,26 +145,28 @@ export function CredentialProfiles() {
         <CredentialInputs metadata={review.proposed} disabled={locked} />
       </>}
       {review.kind === "remove" && <p>This removes the selected {modeName(review.previous.mode)} profile from active settings. Its credentials may remain in retained history.</p>}
-      {(review.kind === "add" || review.kind === "edit" || review.kind === "remove") &&
-        <p className="pm-muted">This affects new calls in all MCP instances using this installation. Recovery can restore a previous profile.</p>}
-      {(review.kind === "sign-out" || review.kind === "cancel-sign-in") && <p>This only affects this MCP instance and does not revoke access at the provider.</p>}
+      <p className="pm-muted">{review.kind === "sign-out" || review.kind === "cancel-sign-in"
+        ? "This only affects this MCP instance and does not revoke access at the provider."
+        : "This affects new calls in all MCP instances using this installation. Recovery can restore a previous profile."}</p>
       <div className="pm-actions"><button disabled={locked}>{busy === "saving" ? "Applying…" : review.kind === "remove" ? "Confirm removal" :
         review.kind === "sign-out" ? "Confirm sign out" : review.kind === "cancel-sign-in" ? "Cancel sign-in attempt" : "Confirm and save"}</button>
         {editor ? <button disabled={!!busy} type="button" className="pm-secondary" onClick={() => { setReview(null); setIssue(null); }}>Back to edit</button> :
           <button disabled={!!busy} type="button" className="pm-secondary" onClick={discard}>Back to profiles</button>}</div>
-    </form> : editor ? <form className="pm-card" onSubmit={event => { event.preventDefault(); reviewAction(editor.kind, metadataFields(editor.draft)); }}>
-      <div className="pm-card-head"><h2 ref={heading} tabIndex={-1}>{editorKind === "add" ? "Add profile" : "Edit profile"}</h2>
-        {editor.changed && <span className="pm-status">Unsaved changes</span>}</div>
+    </form> : editor ? <form className="pm-card" aria-labelledby="profile-editor" onSubmit={event => { event.preventDefault(); reviewAction(editor.kind, metadataFields(editor.draft)); }}>
+      <CardHeading title={editorKind === "add" ? "Add profile" : "Edit profile"} id="profile-editor" heading={heading}
+        status={editor.changed && <span className="pm-status">Unsaved changes</span>} />
       <ProfileFields draft={editor.draft} editing={editorKind === "edit"} disabled={locked} issue={issue}
         change={draft => { setEditor({ ...editor, draft, changed: true }); setIssue(null); }} />
       <div className="pm-actions"><button disabled={locked}>{busy === "reviewing" ? "Checking profile…" : "Review profile"}</button>
         <button disabled={!!busy} type="button" className="pm-secondary" onClick={discard}>Back to profiles</button></div>
     </form> : <section className="pm-card" aria-labelledby="saved-profiles">
       <h2 id="saved-profiles">Saved profiles</h2>
-      {!saved.profiles.length && <p>No profiles saved. Add one only if your API needs authentication.</p>}
+      <p className="pm-muted">Pass a saved alias as <code>credentialAlias</code> in <code>http_request</code>. Omit it to use No Auth; no profile is needed.</p>
+      {saved.profiles.some(({ session }) => session === "standalone") && <p className="pm-muted">To sign in or out, ask the AI agent that will use this profile to open the PostMate panel with the <code>settings</code> tool.</p>}
+      {!saved.profiles.length && <p>No profiles saved.</p>}
       {saved.profiles.map(profile => <article key={profile.alias} className="pm-profile">
         <h3>{profile.alias}</h3><p>{modeName(profile.metadata.mode)} · {profile.metadata.origin}</p>
-        {profile.session === "standalone" ? <p className="pm-muted">Configured. Open the owning MCP instance’s panel using <code>get_settings_ui_url</code> to sign in or out.</p> :
+        {profile.session === "standalone" ? <p className="pm-muted">Configured. Session controls are unavailable in this panel.</p> :
           profile.session && <p className="pm-status">{statusLabels[profile.session]} in this MCP instance</p>}
         <div className="pm-actions">
           <button disabled={locked} type="button" className="pm-secondary" onClick={() => begin(profile)}>Edit</button>

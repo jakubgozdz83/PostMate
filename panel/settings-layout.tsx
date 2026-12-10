@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode, Ref } from "react";
 import type { useSettingsSection } from "./settings-section";
 
@@ -5,6 +6,7 @@ const sections = [
   { title: "Connection", path: "/" },
   { title: "Credential Profiles", path: "/credential-profiles" },
   { title: "HTTP Policies", path: "/http-policies" },
+  { title: "TLS", path: "/tls" },
 ] as const;
 
 export function SettingsLayout({ title, dirty, saving, children }: {
@@ -13,7 +15,6 @@ export function SettingsLayout({ title, dirty, saving, children }: {
   return <div className="pm-shell">
     <header className="pm-top">
       <span className="pm-brand"><span aria-hidden="true" className="pm-mark">P</span>PostMate</span>
-      <span className="pm-local">Local settings</span>
     </header>
     <div className="pm-layout">
       <nav aria-label="Settings sections" className="pm-nav">
@@ -29,6 +30,52 @@ export function SettingsLayout({ title, dirty, saving, children }: {
         <p className="pm-foot">Keep this panel on your machine. Local processes that can reach it can manage settings.</p>
       </section>
     </div>
+  </div>;
+}
+
+export function CardHeading({ title, id, heading, status }: {
+  title: string; id?: string; heading?: Ref<HTMLHeadingElement>; status?: ReactNode;
+}) {
+  return <div className="pm-card-head">
+    <h2 id={id} ref={heading} tabIndex={heading ? -1 : undefined}>{title}</h2>
+    {status}
+  </div>;
+}
+
+export function FieldHelp({ title, id, help, children }: { title: string; id: string; help: ReactNode; children: ReactNode }) {
+  const trigger = useRef<HTMLSpanElement>(null);
+  const [hovered, hover] = useState(false);
+  const [focused, focus] = useState(false);
+  const [pinned, pin] = useState(false);
+  const [dismissed, dismiss] = useState(false);
+  const open = !dismissed && (hovered || focused || pinned);
+
+  useEffect(() => {
+    if (!open) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) { pin(false); dismiss(true); }
+    };
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !trigger.current?.contains(event.target)) { pin(false); dismiss(true); }
+    };
+    document.addEventListener("keydown", escape);
+    document.addEventListener("pointerdown", outside);
+    return () => {
+      document.removeEventListener("keydown", escape);
+      document.removeEventListener("pointerdown", outside);
+    };
+  }, [open]);
+
+  return <div className="pm-field-help">
+    {children}
+    <span ref={trigger} className="pm-help-trigger"
+      onPointerEnter={event => { if (event.pointerType !== "touch") { hover(true); dismiss(false); } }}
+      onPointerLeave={() => hover(false)}>
+      <button type="button" className="pm-help-button" aria-label={`Help: ${title}`} aria-describedby={id}
+        onFocus={() => { focus(true); dismiss(false); }} onBlur={() => { focus(false); pin(false); }}
+        onClick={() => { dismiss(pinned); pin(!pinned); }}>?</button>
+      <span id={id} role="tooltip" className="pm-tooltip" hidden={!open}>{help}</span>
+    </span>
   </div>;
 }
 

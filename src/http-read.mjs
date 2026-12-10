@@ -5,8 +5,9 @@ import { connect, isIP } from "node:net";
 import { pipeline } from "node:stream/promises";
 import { connect as connectTls } from "node:tls";
 import { transportFailure } from "./http-failure.mjs";
-import { socketHostname } from "./node-runtime.mjs";
+import { socketHostname, waitForSignal } from "./node-runtime.mjs";
 import { contentDecoders, decodePartial, textDecoder } from "./read-encoding.mjs";
+import { caForConnection } from "./tls-settings.mjs";
 
 function startRequest(url, headers, signal, wire, socket) {
   const send = url.protocol === "https:" ? httpsRequest : httpRequest;
@@ -89,7 +90,7 @@ function hasNoBody(code, response) {
     /^0+$/.test(response.headers["content-length"] ?? "");
 }
 
-/** @typedef {ReturnType<typeof transportFailure>["kind"] | "timeout" | "body_limit_exceeded" | "unsupported_content_encoding" | "unsupported_charset" | "invalid_utf8" | "invalid_body_encoding" | "endpoint_not_allowed" | "token_acquisition_failed" | "digest_challenge_required"} ReadFailure */
+/** @typedef {ReturnType<typeof transportFailure>["kind"] | "tls_ca_file_invalid" | "timeout" | "body_limit_exceeded" | "unsupported_content_encoding" | "unsupported_charset" | "invalid_utf8" | "invalid_body_encoding" | "endpoint_not_allowed" | "token_acquisition_failed" | "digest_challenge_required"} ReadFailure */
 
 /**
  * @param {string} endpoint
@@ -97,7 +98,7 @@ function hasNoBody(code, response) {
  * @param {AbortSignal} hostSignal
  * @param {{method: string, path: string, body?: Uint8Array}} wire
  * @param {(address: string, port: number, signal: AbortSignal) => Promise<boolean>} allowDestination
- * @param {{matchesCredential?: (text: string) => boolean, verifyTls?: boolean, requireHttps?: boolean,
+ * @param {{matchesCredential?: (text: string) => boolean, verifyTls?: boolean, requireHttps?: boolean, extraCaPath?: string,
  * expiresAt?: number, authorizedUntil?: number, maxWireBodyBytes?: number,
  * beforeRequest?: (signal: AbortSignal) => Promise<boolean>, onHeaders?: (response: import('node:http').IncomingMessage) => boolean | void}} [policy]
  * @returns {Promise<{code: number | null, headerValues: [string, string][] | null, body: string | null, responseTimeMs: number, failure: ReadFailure | null, causeCode?: string}>}
@@ -163,7 +164,10 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
     if (secure) {
       // noinspection JSUnusedAssignment
       phase = "tls";
-      tlsSocket = connectTls({ socket, host, rejectUnauthorized: verifyTls, ...(isIP(host) === 0 && { servername: host }) });
+      const ca = policy.extraCaPath === undefined ? undefined : await waitForSignal(caForConnection(policy.extraCaPath), signal);
+      checkDeadline();
+      if (!ca && policy.extraCaPath !== undefined) return finish("tls_ca_file_invalid");
+      tlsSocket = connectTls({ socket, host, ca, rejectUnauthorized: verifyTls, ...(isIP(host) === 0 && { servername: host }) });
       tlsSocket.on("error", () => {});
       await once(tlsSocket, "secureConnect", { signal });
       checkDeadline();

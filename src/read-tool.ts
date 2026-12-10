@@ -7,7 +7,7 @@ import type { CredentialRedaction } from "./http-authentication.js";
 import { readHttp } from "./http-read.mjs";
 import { httpRequestSchema, parseHttpRequestArguments } from "./http-request-config.js";
 import { prepareHttpRequest } from "./http-request.mjs";
-import { defaultAllowedResponseHeaders, defaultSettings, isOAuthProfile, protectedResponseHeaders } from "./local-settings.js";
+import { defaultAllowedResponseHeaders, defaultHttpBodyBytes, defaultSettings, isOAuthProfile, protectedResponseHeaders } from "./local-settings.js";
 import { matchesHttpsOrigin, verifyTlsAtStartup } from "./node-runtime.mjs";
 import type { oauthSessions } from "./oauth-client.mjs";
 import { validRequestHeaders } from "./read-config.js";
@@ -17,9 +17,10 @@ import type { createSettingsPanel } from "./local-settings-panel.mjs";
 import type { panelDestinationGuard } from "./panel-registry.mjs";
 import type { settingsStore } from "./settings-store.mjs";
 
-export const settingsInstructions = "When the user needs to configure the API endpoint, change settings, or manage credentials, call get_settings_ui_url and share the returned local link. Never ask for credentials in the conversation. Do not forward the panel or expose it on another interface.";
+const settingsToolName = "settings";
+export const settingsInstructions = `When the user needs to configure the API endpoint, change settings, or manage credentials, call ${settingsToolName} and share the returned local link. Never ask for credentials in the conversation. Do not forward the panel or expose it on another interface.`;
 const headerHint = `Change returnResponseHeaderValues or allowedResponseHeaders in the PostMate settings panel for new calls. The default allowlist is ${defaultAllowedResponseHeaders.join(", ")}; an empty list omits all values. For a single call, returnResponseHeaderValues can enable allowlisted values or omit all values. Each placeholder explains why its value was omitted. Protected header values are never returned.`;
-const bodyHint = "Change httpBodyLimitBytes in the PostMate settings panel for new calls. The built-in default is 10485760 bytes (10 MiB). For a single call, maxResponseBodyBytes can only lower the saved limit. The response limit counts bytes after HTTP decompression and before text decoding.";
+const bodyHint = `Change httpBodyLimitBytes in the PostMate settings panel for new calls. The built-in default is ${defaultHttpBodyBytes} bytes (${defaultHttpBodyBytes / 1_048_576} MiB). For a single call, maxResponseBodyBytes can only lower the saved limit. The response limit counts bytes after HTTP decompression and before text decoding.`;
 const timeoutHint = "Change timeoutMs in the PostMate settings panel for new calls, or pass timeoutMs for a single call (1 to 1800000 ms). The built-in default is 30000 ms.";
 const httpTool: Tool = {
   name: "http_request",
@@ -28,7 +29,7 @@ const httpTool: Tool = {
   inputSchema: z.toJSONSchema(httpRequestSchema, { io: "input" }) as Tool["inputSchema"],
 };
 const linkTool: Tool = {
-  name: "get_settings_ui_url",
+  name: settingsToolName,
   description: "Get a verified settings panel link, starting the panel if needed. Share the link with the user; it only works in a browser on the same machine as PostMate.",
   annotations: { readOnlyHint: false },
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -72,7 +73,8 @@ function toolError(failure: Failure, options: ResultOptions, causeCode?: string)
     connection_refused: "The API server refused the connection. Check that the service is running and listening on the configured port.",
     connection_unreachable: "The API server could not be reached. Check the network, VPN, and firewall.",
     connection_failed: "PostMate could not establish a TCP connection to the API. Check the endpoint, port, and network access from the MCP host.",
-    tls_certificate_untrusted: "Node.js does not trust the API server's certificate chain. Check the server's certificate chain. For a private CA, set NODE_EXTRA_CA_CERTS to its PEM certificate file in the MCP server launch environment, then restart PostMate.",
+    tls_certificate_untrusted: "Node.js does not trust the API server's certificate chain. Check the server's certificate chain. For a private CA, enter the PEM certificate path under TLS → Extra CA Certificates. To use NODE_EXTRA_CA_CERTS in the MCP launch environment instead, clear the panel override and restart PostMate after changing the environment.",
+    tls_ca_file_invalid: "PostMate could not use the private CA bundle. Check the PEM file saved under TLS → Extra CA Certificates and the Node trust mode.",
     tls_hostname_mismatch: "The API server's certificate does not match the configured hostname or IP address. Use an endpoint covered by the certificate or replace the certificate.",
     tls_certificate_expired: "A certificate in the API server's TLS chain has expired. Renew the expired certificate and check the system clock.",
     tls_certificate_not_yet_valid: "A certificate in the API server's TLS chain is not valid yet. Check the certificate dates and the system clock.",
@@ -153,7 +155,7 @@ export function registerHttpHandlers(
     const loaded = await store.recover();
     signal.throwIfAborted();
     const settings = loaded.kind === "ok" ? loaded.settings : defaultSettings();
-    const { endpoint, httpBodyLimitBytes, timeoutMs, returnResponseHeaderValues } = settings;
+    const { endpoint, httpBodyLimitBytes, timeoutMs, returnResponseHeaderValues, tlsExtraCaCerts, tlsRejectUnauthorized } = settings;
     const httpDefaults = { timeoutMs, returnResponseHeaderValues, maxResponseBodyBytes: httpBodyLimitBytes };
     const allowedHeaders = new Set<string>(settings.allowedResponseHeaders);
     if (loaded.kind !== "ok") return toolResult(httpDefaults, allowedHeaders, "settings_unavailable");
@@ -188,7 +190,7 @@ export function registerHttpHandlers(
       if (containsHeader(outgoing.headers)) return fail("credential_unusable");
       if (profile.mode === "digest") {
         const result = await digest.request(alias, loaded.credentialRevisions[alias], profile, endpoint, options, signal, outgoing.wire,
-          (literals) => literals.length ? credentialRedaction(settings.credentials, literals) : redaction);
+          (literals) => literals.length ? credentialRedaction(settings.credentials, literals) : redaction, tlsExtraCaCerts);
         const { response } = result;
         if (typeof response === "string") return fail(response);
         if (response.failure === "endpoint_not_allowed" || response.failure === "digest_challenge_required") return fail(response.failure);
@@ -208,7 +210,8 @@ export function registerHttpHandlers(
       }
     }
     const response = await readHttp(endpoint, options, signal, outgoing.wire, allowDestination, {
-      matchesCredential: redaction?.matches, verifyTls: expiresAt !== undefined || verifyTlsAtStartup,
+      matchesCredential: redaction?.matches, verifyTls: expiresAt !== undefined || (tlsRejectUnauthorized ?? verifyTlsAtStartup),
+      extraCaPath: tlsExtraCaCerts,
       requireHttps: args.credentialAlias !== undefined, expiresAt, authorizedUntil,
     });
     if (response.failure === "endpoint_not_allowed" || response.failure === "token_acquisition_failed") return fail(response.failure);

@@ -51,16 +51,16 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 **Exit criterion:** Verify all three OAuth grants and Digest end to end without changing existing authentication behavior or exposing secrets to MCP. SigV4 does not block the next phase.
 
 ### Phase 5: Professional Settings Panel ⚙️
-*Make the local browser panel easy to set up, use, and troubleshoot without changing the MCP contract.*
+*Make the local browser panel easy to set up, use, and troubleshoot. Keep the HTTP request contract unchanged.*
 
 [Phase 5 specification](spec/500_spec-design-phase-5-professional-settings-panel.md)
 
 - [x] Organize endpoint and HTTP policy settings into accessible, responsive forms with clear validation and save feedback
 - [x] Improve credential profile management and OAuth sign-in status using the Phase 4 field labels
 - [ ] Verify browser usability, local security controls, and compatibility with existing settings and MCP clients
-- [ ] After panel acceptance, choose a clearer name for `get_settings_ui_url` (candidate: `get_settings_panel_url`). Agree on a compatibility plan for existing MCP clients and workflows before renaming. Keep `http_request` unchanged.
+- [x] Rename the settings-link tool to `settings`. Keep the same input and result, update direct callers to the new name, and reconnect clients after upgrading.
 
-**Progress:** Connection, HTTP Policies, and Credential Profiles have separate review and confirmation flows. The classic panel remains available. Browser accessibility and usability checks are still pending; the panel work does not rename any MCP tools.
+**Progress:** Connection, HTTP Policies, Credential Profiles, and TLS have separate review and confirmation flows. The classic panel remains available. Browser accessibility and usability checks are still pending.
 
 **Exit criterion:** Users can configure an endpoint, manage profiles, and update HTTP policies in the local browser. Saved changes apply without an MCP restart, and existing security boundaries remain in place.
 

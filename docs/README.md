@@ -1,6 +1,6 @@
 # PostMate documentation
 
-This directory describes PostMate **as implemented**. PostMate runs as a local Model Context Protocol (MCP) server with `http_request` for a user-configured API and `get_settings_ui_url` for the local settings link. Changes saved in the panel apply to new calls without restarting MCP. `http_request` can select a saved credential by alias for its trusted HTTPS origin: Bearer, Basic, header API key, Digest, or OAuth 2.0 (Client Credentials, Authorization Code, or opt-in legacy Password Credentials).
+This directory describes PostMate **as implemented**. PostMate runs as a local Model Context Protocol (MCP) server with `http_request` for a user-configured API and `settings` for the local settings link. Changes saved in the panel apply to new calls without restarting MCP. `http_request` can select a saved credential by alias for its trusted HTTPS origin: Bearer, Basic, header API key, Digest, or OAuth 2.0 (Client Credentials, Authorization Code, or opt-in legacy Password Credentials).
 
 | Document | What it covers |
 | --- | --- |

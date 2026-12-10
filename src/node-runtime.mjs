@@ -23,7 +23,7 @@ export async function waitForSignal(pending, signal) {
   }
 }
 
-// This is a Node launch setting, not a PostMate setting or an MCP argument.
+// Fall back to the launch environment only when no local override is saved.
 export const verifyTlsAtStartup = process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0";
 
 /** @param {string} url @returns {string[] | null} */
