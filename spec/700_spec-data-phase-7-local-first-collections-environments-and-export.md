@@ -1,9 +1,9 @@
 ---
-title: 'Phase 4: Local-First Collections, Environments & Export'
+title: 'Phase 7: Local-First Collections, Environments & Export'
 date_created: 2026-11-30
 ---
 
-# Phase 4: Local-First Collections, Environments & Export
+# Phase 7: Local-First Collections, Environments & Export
 
 **Status:** TO-BE
 
@@ -21,7 +21,7 @@ Publish collection names and endpoint summaries through Model Context Protocol (
 
 ## Export collections and requests
 
-Export saved requests and collections to cURL with the same sanitization as [individual request exports](200_spec-design-phase-2-general-http-client-and-user-approval.md#export-individual-requests-to-curl). Convert executed requests and saved collections into OpenAPI snippets without including secret values.
+Export saved requests and collections to cURL without including credentials or other sensitive request data. Convert executed requests and saved collections into OpenAPI snippets without including secret values.
 
 ## In-memory history and caching
 

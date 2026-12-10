@@ -1,13 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { alias, credential, credentialMetadata, ordinarySettings } from "./local-settings.js";
+import { escapeHtml as escape } from "./node-runtime.mjs";
 
 const unavailable = "Settings are unavailable. Run the standalone panel at startup, make an MCP HTTP call to retry recovery, or check access to dist/local-data/.";
 const stale = "Settings changed or this form expired. Open the settings form and try again.";
 const lifetime = 10 * 60_000;
 const maxBody = 256 * 1024;
-const escape = (text) => String(text).replace(/[&<>"']/g, (char) => ({
-  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-})[char]);
 const hidden = (name, value) => `<input type="hidden" name="${name}" value="${escape(value)}">`;
 const field = (label, name, initial = "", type = "text") =>
   `<p><label>${label} <input name="${name}" type="${type}" value="${escape(initial)}"></label></p>`;
@@ -96,7 +94,9 @@ export function settingsPanelHandler({ state, store, destinationAllowed }) {
   }
 
   async function handle(req, res) {
-    const url = new URL(state.url);
+    const readyUrl = state.url;
+    if (!readyUrl) return page(res, 503, "The local settings panel is not ready.");
+    const url = new URL(readyUrl);
     const exact = (name, expected) => req.headersDistinct[name]?.length === 1 && req.headersDistinct[name][0] === expected;
     if (!exact("host", url.host)) return page(res, 403, "Invalid Host.");
     if (req.method === "GET" && req.url === "/health") {

@@ -1,9 +1,9 @@
 ---
-title: 'Phase 6: GraphQL Support'
+title: 'Phase 9: GraphQL Support'
 date_created: 2026-11-30
 ---
 
-# Phase 6: GraphQL Support
+# Phase 9: GraphQL Support
 
 **Status:** TO-BE
 

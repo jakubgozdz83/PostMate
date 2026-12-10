@@ -13,7 +13,7 @@ date_created: 2026-12-01
 
 ## 1. Purpose & scope
 
-This specification covers the entire **Build and inspect requests** item in Phase 2: `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, and `DELETE`, plus query parameters, non-secret custom request headers, request bodies, and structured responses. Reuse the prototype's HTTP behavior where applicable without changing `prototype_http_get` or its configuration. Credential loading, destination selection, and cURL export are out of scope.
+This specification covers the entire **Build and inspect requests** item in Phase 2: `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, and `DELETE`, plus query parameters, non-secret custom request headers, request bodies, and structured responses. Reuse the prototype's HTTP behavior where applicable without changing `prototype_http_get` or its configuration. Credential loading and destination selection are out of scope.
 
 ## 2. Definitions
 
@@ -28,7 +28,7 @@ This specification covers the entire **Build and inspect requests** item in Phas
 - **REQ-003 — No redirects or retries:** Make at most one HTTP request per call, as in the [prototype](104_spec-tool-end-to-end-read.md#redirect-policy). Treat every `3xx` as the final response; do not interpret `Location` as a destination. Do not automatically retry any method, including after a timeout or connection failure.
 - **REQ-004 — Request headers:** Reuse the [prototype's request header rules](104_spec-tool-end-to-end-read.md#request-headers). Reject `Host`, `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Keep-Alive`, `TE`, `Upgrade`, and `Expect` case-insensitively; the HTTP client controls these fields. Reject malformed headers and names that differ only in casing, even when their values match. Return `invalid_arguments` before sending a request. Send all other valid values without rewriting or applying the response header policy.
 - **SEC-001 — Secret values:** MCP tool arguments are visible to the calling side; they are not a private credential channel. Do not put secrets in the endpoint or in `query`, `headers`, or `body` arguments. The [authentication contract](203_spec-tool-http-authentication.md) defines selection by non-secret alias and prevents caller headers from overriding managed credentials.
-- **SEC-002 — Result visibility:** Apply the [existing response header policy](104_spec-tool-end-to-end-read.md#response-header-policy) only to the HTTP response sent back as an MCP result. `Set-Cookie` values are always omitted and other values follow the response settings. Do not copy outgoing headers or request bodies into the result or diagnostics. By default header names remain visible and the body is not redacted; [203](203_spec-tool-http-authentication.md#responses-with-a-managed-credential) adds literal filtering for managed calls.
+- **SEC-002 — Result visibility:** Apply the [existing response header policy](104_spec-tool-end-to-end-read.md#response-header-policy) only to the HTTP response sent back as an MCP result. `Set-Cookie` values are always omitted and other values follow the response settings. Do not copy outgoing headers or request bodies into the result or diagnostics. Apply [203's credential redaction](203_spec-tool-http-authentication.md#responses-with-a-managed-credential) with or without an alias.
 - **REQ-005 — Deadline and cancellation:** Apply one deadline to the HTTP exchange, including sending the request body and reading the response. Apply the response body limit in REQ-006. Use the [existing cancellation and transport-closure behavior](104_spec-tool-end-to-end-read.md#cancellation-and-transport-closure): stop the upload or response read without sending a late reply. For `HEAD`, complete after the final headers without applying the response body limit to the advertised `Content-Length` or decoding a body. A timeout, connection failure, or cancellation does not prove that a write had no effect.
 - **REQ-006 — HTTP body size:** Apply the configured HTTP body limit separately to the request and response, regardless of method. The built-in default is 10 MiB (10,485,760 bytes); the startup setting may raise or lower it. Count actual body bytes, not characters, HTTP headers, transfer framing, or the MCP message size. A body exactly at its effective limit is within the limit.
 - **SEC-003 — Write availability:** Once the endpoint is configured, all seven methods are available. PostMate does not require a separate write enablement setting or per-request approval. The MCP host may apply its own controls. Do not advertise `http_request` as read-only. Configure it only where writes from the calling MCP host are acceptable; a fixed URL restricts the destination, not what the API does with the request.
@@ -93,7 +93,7 @@ Preserve repeated query names, including when a supplied pair has the same name 
 
 ### MCP tool output
 
-Reuse the [eight-field structured result](104_spec-tool-end-to-end-read.md#result): `code`, `headers`, `headerPolicy`, `body`, `bodyPolicy`, `responseTimeMs`, `responseTimeoutPolicy`, and `error`. Return it in `structuredContent` with `content: []`. A completed `HEAD` returns `body: ""`. Other responses use the existing text decoding and partial-read rules, except that [managed calls](203_spec-tool-http-authentication.md#responses-with-a-managed-credential) omit incomplete bodies. Do not parse or reformat JSON or XML. A completed HTTP response is not a PostMate error solely because of its HTTP status, including `3xx`, `4xx`, and `5xx`.
+Reuse the [eight-field structured result](104_spec-tool-end-to-end-read.md#result): `code`, `headers`, `headerPolicy`, `body`, `bodyPolicy`, `responseTimeMs`, `responseTimeoutPolicy`, and `error`. Return it in `structuredContent` with `content: []`. A completed `HEAD` returns `body: ""`. Other responses use the existing text decoding and partial-read rules, except that [calls with saved credentials](203_spec-tool-http-authentication.md#responses-with-a-managed-credential) omit incomplete bodies. Do not parse or reformat JSON or XML. A completed HTTP response is not a PostMate error solely because of its HTTP status, including `3xx`, `4xx`, and `5xx`.
 
 For `http_request`, `bodyPolicy.limitBytes` reports the effective response limit. Its `hint` describes the saved `httpBodyLimitBytes`, the 10 MiB built-in default, and that `maxResponseBodyBytes` can only lower the response limit for one call.
 
@@ -115,7 +115,7 @@ Keep [MCP protocol errors separate from structured tool failures](104_spec-tool-
 | `response_read_failed`, `response_decompression_failed` | Headers arrived but the body transfer or decompression failed. |
 | `unsupported_content_encoding` | `Content-Encoding` is malformed or specifies an unsupported coding. Check before the charset. |
 
-Keep the existing timeout, body-limit, text-decoding, and preflight failures, including cancellation and deadline precedence. For connection failures without final headers, `code`, `headers`, and `body` are `null`; do not put PostMate or Node diagnostic codes in `code`. After final headers, retain the received status and apply the ordinary header visibility rules and [credential redaction](203_spec-tool-http-authentication.md#responses-with-a-managed-credential). Keep a valid decoded partial prefix only for unmanaged transfer, decompression, timeout, or body-limit failures when available; incomplete managed bodies are omitted. Unsupported content encoding and decoding failures return `body: null`.
+Keep the existing timeout, body-limit, text-decoding, and preflight failures, including cancellation and deadline precedence. For connection failures without final headers, `code`, `headers`, and `body` are `null`; do not put PostMate or Node diagnostic codes in `code`. After final headers, retain the received status and apply the ordinary header visibility rules and [credential redaction](203_spec-tool-http-authentication.md#responses-with-a-managed-credential). Keep a valid decoded partial prefix for transfer, decompression, timeout, or body-limit failures only if the settings snapshot contains no saved credentials. Unsupported content encoding and decoding failures return `body: null`.
 
 #### TLS launch policy
 
@@ -206,7 +206,7 @@ Run `npm ci`, `npm run typecheck`, `npm run build`, and `npm run test:smoke` on 
 | `22.12.0` (minimum) | Passed | Passed | Passed | 146/146 passed |
 | `26.13.1` (development) | Passed | Passed | Passed | 146/146 passed |
 
-These results complete **Build and inspect requests**. Authentication and cURL export remain separate Phase 2 items.
+These results complete **Build and inspect requests**. Authentication is a separate Phase 2 item.
 
 ## 11. Related specifications
 

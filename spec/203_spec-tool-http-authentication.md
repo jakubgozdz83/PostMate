@@ -5,17 +5,17 @@ date_created: 2026-12-08
 
 # HTTP authentication
 
-**Status:** Implemented for Phase 2: No Auth (default), Bearer, Basic, and header API key. OAuth and request signing remain follow-up work.
+**Status:** Implemented for Phase 2: No Auth (default), Bearer, Basic, and header API key. See [Phase 4](400_spec-design-phase-4-advanced-http-authentication.md) for planned extensions.
 
 This specification defines the scope of the **Support common authentication** roadmap item for `http_request`. It distinguishes attaching an existing credential from obtaining one automatically.
 
 ## Purpose and scope
 
-Preserve requests without managed credentials and add three ways to attach locally configured credentials to the HTTP endpoint selected from the settings at the start of each call. This applies only to `http_request`. Token acquisition, request signing, credential setup and storage tooling, and cURL export are separate work.
+Preserve requests without managed credentials and add three ways to attach locally configured credentials to the HTTP endpoint selected from the settings at the start of each call. This applies only to `http_request`. Token acquisition, request signing, and credential setup and storage tooling are separate work.
 
 [202 — Local settings UI](202_spec-design-local-settings-ui.md) defines how the user configures profiles and stores secrets independently of MCP. This specification governs how `http_request` will resolve an alias and use the credential on the wire.
 
-## Supported and anticipated modes
+## Supported modes
 
 | Mode | Behavior | Priority |
 | --- | --- | --- |
@@ -23,12 +23,8 @@ Preserve requests without managed credentials and add three ways to attach local
 | Bearer Token | Add a pre-issued token in `Authorization: Bearer …`. PostMate does not obtain or renew it. | Phase 2; implement first. |
 | Basic Auth | Encode `username:password` as UTF-8 bytes, then Base64, and send it in `Authorization: Basic …` over HTTPS. UTF-8 is PostMate's encoding choice; Base64 is not encryption. | Phase 2; after Bearer. |
 | API key | Add a pre-issued key in a configured request header, not in the URL. | Phase 2; after Basic Auth. |
-| OAuth 2.0: Client Credentials | Obtain an access token for the application without signing in a user. | Follow-up; first choice for automatic token acquisition between services. |
-| OAuth 2.0: Authorization Code | Obtain a token on behalf of a user after browser sign-in, with Proof Key for Code Exchange (PKCE). | Follow-up when user-delegated access is needed. |
-| OAuth 2.0: Password grant (Direct Access Grant in Keycloak) | Exchange a saved username and password for a token at the configured HTTPS token endpoint. | OAuth follow-up; opt-in compatibility mode for legacy deployments that support this grant. |
-| AWS Signature Version 4 (SigV4) | Sign each request as required by the target AWS service. | Follow-up when an AWS integration needs it. |
 
-The OAuth follow-up is provider-neutral. Discover endpoints through standard OAuth or OpenID Connect (OIDC) metadata when available, or let the user configure them explicitly. Keycloak is an example, not a dependency. [RFC 9700 §2.4](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.4) states that the password grant MUST NOT be used. PostMate plans to offer it only as an explicitly selected compatibility mode for legacy deployments, not as a recommendation for new integrations or an automatic fallback. Keep saved passwords and issued tokens out of MCP arguments, responses, and diagnostics.
+[Phase 4 — Advanced HTTP authentication](400_spec-design-phase-4-advanced-http-authentication.md) defines the provider-neutral OAuth grants, Digest Auth, and conditional AWS SigV4 follow-up. The requirements below apply to Phase 2 modes unless a later specification explicitly reuses them.
 
 ## Definitions
 
@@ -38,10 +34,10 @@ The OAuth follow-up is provider-neutral. Discover endpoints through standard OAu
 
 ## Requirements and constraints
 
-- **REQ-001:** Omitting a credential alias preserves the existing `http_request` behavior. No Auth means PostMate adds no managed credential, not that existing custom headers such as `Authorization` are forbidden. Do not pass secrets through MCP arguments. No separate No Auth flag is required.
+- **REQ-001:** Omitting a credential alias adds no managed credential. No Auth does not forbid existing custom headers such as `Authorization` and does not disable response redaction. Do not pass secrets through MCP arguments. No separate No Auth flag is required.
 - **REQ-002:** When a valid alias is selected, add only the credential header specified by that profile. Reject a caller-supplied header with the same name (case-insensitive) instead of overriding it or sending both.
 - **REQ-003:** Use the API key's configured header name without rewriting it. Keep the existing header syntax checks and HTTP-client restrictions; do not add a separate allowlist or denylist for API key header names. If a saved profile cannot be used under those restrictions, or would overwrite a header generated by the client for this request, reject that call without marking the settings file corrupt or restoring history.
-- **SEC-001:** Keep managed secrets out of MCP arguments and diagnostics. Return response content only after applying the literal redaction policy below to the credential selected for that call. Do not log raw request credentials or unfiltered responses.
+- **SEC-001:** Keep managed secrets out of MCP arguments and diagnostics. Apply the literal redaction policy below to all saved credentials in the call's validated settings snapshot, even if no alias is selected. Do not log raw request credentials or unfiltered responses.
 - **SEC-002:** Read the endpoint, selected profile, and credential value from the same validated configuration snapshot at the start of the call, as defined in [202](202_spec-design-local-settings-ui.md#stable-mcp-tool-discovery). Require HTTPS and an exact match of the normalized scheme, host, and port. Send the credential after the TLS handshake, with certificate and hostname verification required by default. Use that same endpoint and credential without reloading either mid-call. A later panel save affects subsequent calls, not the one in progress. Preserve the panel destination guard, no redirects, and no retries.
 - **SEC-003:** An unknown alias, unusable credential, origin mismatch, or header conflict must fail before any HTTP request is sent. Do not fall back to No Auth.
 
@@ -53,11 +49,11 @@ Add an optional `credentialAlias` to `http_request` using the [202 alias syntax]
 
 ### Responses with a managed credential
 
-- Keep the existing eight-field result and return the decoded body and permitted response headers for authenticated calls, not just status and time. Apply the existing response-header policy; `returnResponseHeaderValues` cannot disable redaction or expose otherwise protected values.
-- Match exact, case-sensitive strings from the selected profile and the request header PostMate constructed: the Bearer token and complete `Bearer …` value; the Basic username, password, `username:password` pair, Base64 payload and complete `Basic …` value; or the API key value. Replace matching text with `[REDACTED]` in permitted header values and the decoded body, without parsing or rewriting the rest of the body. Redact repeated and overlapping matches. Omit an affected field instead of returning it if a literal match would remain after redaction.
-- Check **every original response header name** as received, including duplicates, before lowercasing, merging, or choosing the first occurrence. Also check the normalized lowercase name that would be exposed to MCP, using the same literal matching rule. If either check matches for any occurrence, omit the **entire entry for that normalized name**, including otherwise safe duplicates and omission placeholders. When returning `headerPolicy.allowedNames` for a call with a managed credential, omit any name that contains a literal match there as well. Continue to apply the ordinary grouping and visibility rules to other headers.
-- Apply this policy to all HTTP statuses and to headers retained when a response read fails. For an incomplete managed response body, return `body: null` instead of a partial prefix that could end inside a credential; keep the received status and filtered headers when available. Preserve the existing decoding, limits, cancellation and failure reporting otherwise, and leave calls without an alias unchanged.
-- Redaction protects against literal reflection of the known values, not arbitrary encodings, transformations, or secrets unrelated to the selected profile. Treat the configured origin as trusted to return appropriate data. Do not describe this policy as a guarantee that an arbitrary response contains no sensitive data.
+- Keep the existing eight-field result and return the decoded body and permitted response headers, not just status and time. Apply the same redaction regardless of alias selection or endpoint origin. `returnResponseHeaderValues` cannot disable redaction or expose otherwise protected values.
+- Match exact, case-sensitive strings from each saved profile: the Bearer token and complete `Bearer …` value; the Basic username, password, `username:password` pair, Base64 payload and complete `Basic …` value; or the API key value. Also match the panel's HTML-escaped forms and JSON string contents escaped by `JSON.stringify`. Replace matching text with `[REDACTED]` in permitted header values and the decoded body. Redact repeated and overlapping matches. Omit an affected field if a match would remain after redaction.
+- Check **every original response header name** as received, including duplicates, before lowercasing, merging, or choosing the first occurrence. Also check the normalized lowercase name that would be exposed to MCP. Omit the **entire entry for that normalized name** if either check matches for any occurrence. Omit matching names from `headerPolicy.allowedNames` as well, including on preflight failures.
+- Apply this policy to all HTTP statuses and to headers retained when a response read fails. If the snapshot contains any saved credentials, omit incomplete response bodies rather than returning a prefix that might end inside a credential. Keep the received status and filtered headers when available. Without saved credentials, keep the ordinary partial-read behavior.
+- This is exact matching of known forms, not a guarantee against arbitrary transformations or values outside the call's snapshot, including credentials saved after the call starts. Treat the configured origin as trusted to return appropriate data.
 
 ### Structured tool failures before sending
 
@@ -77,7 +73,7 @@ A completed HTTP `401` or `403` is an API response, not a PostMate configuration
 
 ## Acceptance and validation
 
-- **AC-001:** Without an alias, no managed credential header is added and existing requests behave as before.
+- **AC-001:** Without an alias, no managed credential header is added. Verify that ordinary HTTP calls still redact known saved values, including the configured HTML- and JSON-escaped forms, and omit incomplete bodies when credentials are present.
 - **AC-002:** With a valid profile for each managed mode, a matching HTTPS fixture receives the expected header. For an API key, the fixture also verifies that the key is absent from the URL.
 - **AC-003:** For each failure in the pre-send table, verify the exact code, fixed message, null response fields, and that the fixture receives no request. Include missing endpoint with an unknown alias, a case-insensitive caller-header conflict, and an API key profile that conflicts with an existing client restriction. The unusable profile must not trigger settings recovery.
 - **AC-004:** For each managed mode, reflect the synthetic credential as literal text in a response header or body and verify redaction, including a header name, repeated or overlapping matches, and retained headers on a failed read. Verify that unrelated content remains visible, an incomplete body is omitted, and the raw values and the generated authorization value never enter results or diagnostics as reflected data. Check that completed `401` and `403` responses are not tool errors.

@@ -1,5 +1,5 @@
 import type { Settings } from "./local-settings.js";
-import { utf8Base64 } from "./node-runtime.mjs";
+import { escapeHtml, utf8Base64 } from "./node-runtime.mjs";
 
 const marker = "[REDACTED]";
 type Range = [start: number, end: number];
@@ -41,9 +41,10 @@ function literalRedaction(values: string[]) {
   return {
     matches,
     redact(text: string): string | null {
-      if (!matches(text)) return text;
+      const present = literals.filter((literal) => text.includes(literal));
+      if (present.length === 0) return text;
       if (matches(marker)) return null;
-      const cursors = literals.map((literal) => {
+      const cursors = present.map((literal) => {
         const iterator = occurrences(text, literal);
         return { iterator, range: iterator.next().value };
       });
@@ -87,14 +88,25 @@ export type CredentialRedaction = ReturnType<typeof literalRedaction>;
 
 export function managedCredential(profile: Settings["credentials"][string]) {
   if (profile.mode === "apiKey") {
-    return { name: profile.headerName, value: profile.key, redaction: literalRedaction([profile.key]) };
+    return { name: profile.headerName, value: profile.key };
   }
   if (profile.mode === "bearer") {
-    const value = `Bearer ${profile.token}`;
-    return { name: "Authorization", value, redaction: literalRedaction([profile.token, value]) };
+    return { name: "Authorization", value: `Bearer ${profile.token}` };
   }
-  const pair = `${profile.username}:${profile.password}`;
-  const payload = utf8Base64(pair);
-  const value = `Basic ${payload}`;
-  return { name: "Authorization", value, redaction: literalRedaction([profile.username, profile.password, pair, payload, value]) };
+  return { name: "Authorization", value: `Basic ${utf8Base64(`${profile.username}:${profile.password}`)}` };
+}
+
+export function credentialRedaction(credentials: Settings["credentials"]): CredentialRedaction | undefined {
+  const literals: string[] = [];
+  for (const profile of Object.values(credentials)) {
+    const { value } = managedCredential(profile);
+    if (profile.mode === "basic") {
+      literals.push(profile.username, profile.password, `${profile.username}:${profile.password}`, value.slice("Basic ".length));
+    } else if (profile.mode === "bearer") {
+      literals.push(profile.token);
+    }
+    literals.push(value);
+  }
+  if (literals.length === 0) return undefined;
+  return literalRedaction(literals.flatMap((text) => [text, escapeHtml(text), JSON.stringify(text).slice(1, -1)]));
 }

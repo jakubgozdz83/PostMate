@@ -19,9 +19,11 @@ PostMate serves MCP `2026-07-28` and accepts the MCP `2025-11-25` `initialize` h
 
 Ask your agent for the settings link (`get_settings_ui_url`), or run `node dist/index.js --settings` and open the URL printed in the terminal. The link works only in a browser on the machine running PostMate. Do not forward it or enter credentials in the agent conversation.
 
+Each MCP instance has its own panel URL. Its panel closes when that instance disconnects. The standalone command starts a separate panel that expires after five minutes. All panels for the same installation share saved settings.
+
 Enter an absolute HTTP(S) endpoint without user information, a query, a fragment, or secrets in the path. Review and confirm your changes. The next call in any MCP instance from this installation uses the saved settings without reconnecting. To migrate, enter the old endpoint in the panel; PostMate no longer reads `.env` or `POSTMATE_*` settings. Use `http_request` with `method: "GET"` in place of the removed prototype.
 
-PostMate stores settings in `dist/local-data/settings.json`, with the five most recent committed saves in `dist/local-data/settings-history/`. Retain `dist/local-data/` when rebuilding or updating. If upgrading from a build that used `history/`, stop its MCP and panel processes before switching builds; PostMate renames the old directory automatically. Corruption can cause an earlier valid revision to be restored; a missing file starts with defaults and no endpoint. An I/O failure leaves MCP running but prevents HTTP requests until settings are readable again.
+PostMate stores settings in `dist/local-data/settings.json`, with the five most recent committed saves in `dist/local-data/settings-history/`. Retain `dist/local-data/` when rebuilding or updating. Stop older MCP and panel processes before switching builds; if the old build used `history/`, PostMate renames it automatically. Corruption can cause an earlier valid revision to be restored; a missing file starts with defaults and no endpoint. An I/O failure leaves MCP running but prevents HTTP requests until settings are readable again.
 
 The panel can store and explicitly show Bearer, Basic and header API key credentials. They are **plaintext** in the active file and retained revisions, and removing a credential from the active file does not erase it from history. The panel has no login; local processes can reach it while it runs.
 
@@ -63,9 +65,9 @@ The HTTP body limit applies separately to the encoded request body and to the re
 
 ## Trust boundaries
 
-- PostMate does not load application configuration from the working directory or accept it through MCP. Callers cannot replace the saved endpoint or set HTTP client-controlled headers. The local panel is never an `http_request` destination.
+- PostMate does not load application configuration from the working directory or accept it through MCP. Callers cannot replace the saved endpoint or set HTTP client-controlled headers. PostMate blocks direct `http_request` connections to registered settings panels from the same installation.
 - Configure only endpoints where writes from the MCP host are acceptable. PostMate does not ask for confirmation before sending a write; a timeout, connection failure, or cancellation does not rule out a change at the endpoint.
-- Only configure endpoints whose response body, header names, and any returned header values are intended for the MCP client. Managed calls redact exact reflections of the selected credential in returned values and body, omit matching header names, and return no partial body on a failed read. This does not protect against arbitrary transformations or other sensitive response data.
+- Only configure endpoints whose responses are intended for the MCP client. With or without an alias, `http_request` redacts known forms of all credentials in the call's settings snapshot, omits matching header names, and returns no partial body on a failed read when saved credentials are present. This does not protect against arbitrary transformations or other sensitive response data.
 - `stdout` carries only MCP messages. PostMate uses fixed diagnostics on `stderr` without including raw inputs or exception details.
 
 See the [AS-IS documentation](docs/README.md) for the architecture and technology stack, [CHANGELOG.md](CHANGELOG.md) for notable changes, and [ROADMAP.md](ROADMAP.md) for upcoming work.

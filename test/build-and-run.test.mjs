@@ -4,24 +4,25 @@ import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { createServer, get } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { createServer as createTcpServer } from "node:net";
+import { connect, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createSecureContext } from "node:tls";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import {
   credentialAliasInputSchema,
   credentialProfilesSchema,
 } from "../dist/schemas.js";
-import { acquireLocalLock } from "../dist/local-files.mjs";
+import { embeddedPanelLifecycle } from "../dist/embedded-panel-lifecycle.mjs";
 import { transportFailure } from "../dist/http-failure.mjs";
+import { acquireLocalLock } from "../dist/local-files.mjs";
 import { settingsSchema } from "../dist/local-settings.js";
 import { readHttp } from "../dist/http-read.mjs";
-import { panelDestinationGuard, panelLease, settingsPanelManager } from "../dist/settings-panel.mjs";
+import { panelDestinationGuard, reservePanel } from "../dist/panel-registry.mjs";
 import { settingsStore } from "../dist/settings-store.mjs";
 import { localhostCertificate } from "./localhost-certificate.mjs";
 
@@ -175,9 +176,6 @@ async function isolatedBuild(t) {
   const beforeCleanup = [];
   t.after(async () => {
     await Promise.all(beforeCleanup.map((cleanup) => cleanup()));
-    // The worker is detached by design. Tear down only the panel of this test installation.
-    const record = await readPanelStatus({ storage }).catch(() => undefined);
-    if (record?.mode === "managed") await stopTestPanel(record);
     await rm(root, { recursive: true, force: true, maxRetries: 5 });
     await rm(cwd, { recursive: true, force: true, maxRetries: 5 });
   });
@@ -192,8 +190,7 @@ async function isolatedBuild(t) {
 
 const settingsPath = (build) => join(build.storage, "settings.json");
 const historyPath = (build, ...parts) => join(build.storage, "settings-history", ...parts);
-const statusPath = (build) => join(build.storage, "runtime", "panel-status.json");
-const readPanelStatus = async (build) => JSON.parse(await readFile(statusPath(build), "utf8"));
+const registryPath = (build) => join(build.storage, "runtime", "panels");
 async function writeSettings(build, settings) {
   await mkdir(build.storage, { recursive: true });
   await writeFile(settingsPath(build), JSON.stringify(settings));
@@ -203,18 +200,6 @@ async function trustCertificate(build, cert) {
   await writeFile(path, cert);
   return { NODE_EXTRA_CA_CERTS: path };
 }
-async function stopTestPanel(record) {
-  try {
-    const health = await (await fetch(`${record.url}health`, { signal: AbortSignal.timeout(400) })).json();
-    if (health.instanceId !== record.instanceId) return;
-    process.kill(record.pid, "SIGKILL");
-    for (let i = 0; i < 20; i++) {
-      try { process.kill(record.pid, 0); } catch { break; }
-      await sleep(25);
-    }
-  } catch { /* The test panel may already have exited. */ }
-}
-
 function assertCacheableResult(result, method) {
   assert.equal(result.resultType, "complete", `Expected a complete ${method} result`);
   assert.ok(Number.isInteger(result.ttlMs) && result.ttlMs >= 0,
@@ -230,13 +215,45 @@ async function panelUrl(client) {
   return url;
 }
 
-async function waitForPanel(build) {
-  for (let i = 0; i < 50; i++) {
-    const record = await readPanelStatus(build).catch(() => undefined);
-    if (record) return record;
-    await sleep(50);
-  }
-  assert.fail("Automatic panel startup did not publish a status record");
+async function waitFor(check) {
+  const until = performance.now() + 3_000;
+  do {
+    const result = await check();
+    if (result) return result;
+    await sleep(20);
+  } while (performance.now() < until);
+  assert.fail("Panel test did not reach the expected state");
+}
+
+async function instrumentPanelStartup(build) {
+  // Instrument only the copied test build. Two files allow the parent to park
+  // an actual MCP child between bind and publication, with no production toggles.
+  const dist = dirname(build.entrypoint);
+  const registry = join(dist, "panel-registry.mjs");
+  await rename(registry, join(dist, "real-panel-registry.mjs"));
+  await writeFile(registry, `
+    import { access, writeFile } from 'node:fs/promises';
+    import { join } from 'node:path';
+    import { setTimeout as sleep } from 'node:timers/promises';
+    import { reservePanel as reserve } from './real-panel-registry.mjs';
+    export * from './real-panel-registry.mjs';
+    export async function reservePanel(directory) {
+      const registration = await reserve(directory);
+      return { ...registration, async publish(port, signal) {
+        if (process.env.TEST_PANEL_STARTUP === 'pause') {
+          await writeFile(join(directory, 'test-bound'), String(port));
+          while (!(await access(join(directory, 'test-resume')).then(() => true, () => false))) {
+            await sleep(10, undefined, { signal });
+          }
+        }
+        if (process.env.TEST_PANEL_STARTUP === 'fail' &&
+            !(await access(join(directory, 'test-resume')).then(() => true, () => false))) {
+          throw new Error('Synthetic publication failure');
+        }
+        await registration.publish(port);
+      } };
+    }
+  `);
 }
 
 const postForm = (url, route, fields, origin = new URL(url).origin) => fetch(new URL(route, url), {
@@ -395,101 +412,134 @@ test("a timed-out local lock contender removes its ticket and leaves the holder 
 
 test("the destination guard checks the connected peer before sending any request bytes", limitTime, async (t) => {
   const build = await isolatedBuild(t);
-  const folder = join(build.storage, "runtime");
-  await mkdir(folder, { recursive: true });
+  const registration = await reservePanel(build.storage);
+  t.after(() => registration.release());
   let bytes = 0;
-  const server = createTcpServer((socket) => socket.on("data", (chunk) => { bytes += chunk.length; }));
+  let peer;
+  const drained = Promise.withResolvers();
+  const server = createTcpServer((socket) => {
+    peer = socket;
+    socket.on("data", (chunk) => { bytes += chunk.length; });
+    socket.once("close", drained.resolve);
+  });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  t.after(() => new Promise((resolve) => { peer?.destroy(); server.close(resolve); }));
   const port = server.address().port;
-  await writeFile(join(folder, "panel-binding.json"), JSON.stringify({ url: `http://127.0.0.1:${port}/`,
-    instanceId: "deadbeef-0000-4000-8000-000000000000", pid: process.pid, mode: "managed" }));
-  const result = await readHttp(`https://localhost:${port}/reveal`, {
+  await registration.publish(port);
+  const result = await readHttp(`https://localhost:${port}/`, {
     headers: {}, timeoutMs: 5_000, returnResponseHeaderValues: true, maxResponseBodyBytes: 10,
-  }, new AbortController().signal, { method: "POST", path: "/reveal", body: Buffer.from("never sent") },
-  panelDestinationGuard(build.storage));
+  }, new AbortController().signal, { method: "GET", path: "/" }, panelDestinationGuard(build.storage));
   assert.equal(result.failure, "endpoint_not_allowed");
+  await drained.promise;
   assert.equal(bytes, 0);
 });
 
-test("local API calls do not take the panel state lock but wait for an unpublished listener", limitTime, async (t) => {
+test("the registry fails closed for pending or malformed bindings and allows unrelated ports once published", limitTime, async (t) => {
   const build = await isolatedBuild(t);
-  const api = await fixture(t, (_req, res) => res.end("unrelated API"));
-  const folder = join(build.storage, "runtime");
-  const binding = join(folder, "panel-binding.json");
+  const first = await reservePanel(build.storage);
+  await first.publish(12_345);
+  const second = await reservePanel(build.storage);
   const allow = panelDestinationGuard(build.storage);
-  const apiPort = Number(new URL(api.url).port);
-  const releaseState = await acquireLocalLock(folder, "panel-state");
+  const apiPort = 12_347;
   try {
-    const result = await readHttp(api.url, {
-      headers: {}, timeoutMs: 1_000, returnResponseHeaderValues: true, maxResponseBodyBytes: 32,
-    }, new AbortController().signal, { method: "GET", path: "/" }, allow);
-    assert.equal(result.failure, null);
-    assert.equal(result.body, "unrelated API");
-
-    const releaseLive = await acquireLocalLock(folder, "panel-live");
-    try {
-      await writeFile(binding, "invalid record");
-      assert.equal(await allow("127.0.0.1", apiPort), false, "A live ticket without a usable binding is not proof of safety");
-      const allowed = allow("127.0.0.1", apiPort);
-      await sleep(40);
-      const panelPort = apiPort === 65_535 ? apiPort - 1 : apiPort + 1;
-      await writeFile(binding, JSON.stringify({ url: `http://127.0.0.1:${panelPort}/`,
-        instanceId: "deadbeef-0000-4000-8000-000000000000", pid: process.pid, mode: "managed" }));
-      assert.equal(await allowed, true, "A newly published binding identifies the different port");
-      assert.equal(await allow("127.0.0.1", panelPort), false);
-    } finally { await releaseLive(); }
-  } finally { await releaseState(); }
+    assert.equal(await allow("127.0.0.1", apiPort), false);
+    const waiting = allow("127.0.0.1", apiPort);
+    await second.publish(12_346);
+    assert.equal(await waiting, true);
+    assert.equal(await allow("127.0.0.1", 12_345), false);
+    assert.equal(await allow("::ffff:127.0.0.1", 12_346), false);
+    const [record] = await readdir(registryPath(build));
+    await writeFile(join(registryPath(build), record), "invalid record");
+    assert.equal(await allow("127.0.0.1", apiPort), false);
+    assert.equal(await allow("192.0.2.1", apiPort), true);
+  } finally { await Promise.all([first.release(), second.release()]); }
 });
 
-test("managed lease accepts new signals while alive; a standalone or expired panel cannot be renewed", () => {
-  let now = 0;
-  const managed = panelLease(true, () => now);
-  const standalone = panelLease(false, () => now);
-  const id = (n) => `deadbeef-0000-4000-8000-00000000000${n}`;
-  assert.equal(managed.receive(id(1)), true);
-  now = 60_000;
-  assert.equal(managed.receive(id(2)), true);
-  now = 120_000;
-  assert.equal(managed.receive(id(2)), false, "A persisted signal cannot renew twice");
-  assert.equal(standalone.receive(id(3)), false);
-  now = 300_000;
-  assert.equal(standalone.expired(), true);
-  assert.equal(managed.expired(), false);
-  now = 360_000;
-  assert.equal(managed.expired(), true);
-  assert.equal(managed.receive(id(3)), false, "A late signal cannot revive the listener");
+test("embedded listeners share startup and close open sockets before recovery", limitTime, async (t) => {
+  const listeners = [];
+  const lifecycle = embeddedPanelLifecycle(() => {
+    const label = String(listeners.length + 1);
+    const listener = createServer((_req, res) => res.end(label));
+    listeners.push(listener);
+    return listener;
+  });
+  t.after(() => lifecycle.close());
+
+  const startup = lifecycle.url();
+  assert.equal(lifecycle.url(), startup);
+  const first = await startup;
+  assert.equal(await (await fetch(first)).text(), "1");
+
+  const connection = connect(Number(new URL(first).port), "127.0.0.1");
+  t.after(() => connection.destroy());
+  const accepted = once(listeners[0], "connection");
+  const disconnected = once(connection, "close");
+  await accepted;
+
+  listeners[0].emit("error", new Error("simulated listener failure"));
+  const replacement = lifecycle.url();
+  assert.equal(lifecycle.url(), replacement);
+  assert.equal(listeners.length, 1, "replacement must wait for listener cleanup");
+  assert.equal(await (await fetch(await replacement)).text(), "2");
+  await disconnected;
+  assert.equal(listeners[0].listening, false);
+  assert.equal(listeners.length, 2);
 });
 
-test("an existing manager renews a verified replacement without fetching its link again", limitTime, async (t) => {
-  const build = await isolatedBuild(t);
-  const client = await openServer(t, build);
-  const url = await panelUrl(client);
-  const old = await readPanelStatus(build);
-  const manager = settingsPanelManager(build.storage, pathToFileURL(build.entrypoint).href, 100);
-  build.beforeCleanup.push(() => manager.close());
-  assert.equal(await manager.url(), url);
-
-  await stopTestPanel(old);
-  await sleep(250); // Let the existing manager tick without any on-demand lookup.
-  assert.equal((await readPanelStatus(build)).instanceId, old.instanceId, "Keep-alive cannot start a replacement");
-  await panelUrl(client);
-  const replacement = await readPanelStatus(build);
-  assert.notEqual(replacement.instanceId, old.instanceId);
-  await client.finish();
-
-  const signalPath = join(build.storage, "runtime", `panel-renew-${replacement.instanceId}`);
-  const previous = await readFile(signalPath, "utf8");
-  for (let i = 0; i < 30; i++) {
-    await sleep(50);
-    if (await readFile(signalPath, "utf8") !== previous) return;
-  }
-  assert.fail("The remaining manager did not renew the replacement");
+test("closing the embedded lifecycle cancels pending startup and prevents later starts", limitTime, async () => {
+  let starts = 0;
+  const lifecycle = embeddedPanelLifecycle(() => { starts++; return createServer(); });
+  const startup = lifecycle.url();
+  const closed = lifecycle.close();
+  assert.equal(await startup, undefined);
+  await closed;
+  assert.equal(await lifecycle.url(), undefined);
+  assert.equal(starts, 1);
 });
 
-async function manualPanel(build) {
-  const processHandle = spawn(process.execPath, [build.entrypoint, "--settings"], {
+test("an embedded listener startup timeout closes that attempt and allows a fresh one", limitTime, async (t) => {
+  const stalled = createServer();
+  stalled.listen = () => stalled;
+  const stopped = once(stalled, "close");
+  let attempts = 0;
+  const lifecycle = embeddedPanelLifecycle(() => ++attempts === 1 ? stalled :
+    createServer((_req, res) => res.end("recovered")), 200);
+  t.after(() => lifecycle.close());
+  assert.equal(await lifecycle.url(), undefined);
+  await stopped;
+  assert.equal(await (await fetch(await lifecycle.url())).text(), "recovered");
+  assert.equal(attempts, 2);
+});
+
+for (const stopping of [false, true]) {
+  test(`panel startup before publication ${stopping ? "is cancelled by stdio EOF" : "shares pending link requests"}`, limitTime, async (t) => {
+    const build = await isolatedBuild(t);
+    await instrumentPanelStartup(build);
+    const client = await openServer(t, { ...build, env: { TEST_PANEL_STARTUP: "pause" } });
+    const port = await waitFor(() => readFile(join(build.storage, "test-bound"), "utf8").catch(() => undefined));
+    const url = `http://127.0.0.1:${port}/`;
+    assert.equal((await fetch(url)).status, 503);
+    client.sendCall(100, {}, linkToolName);
+    client.sendCall(101, {}, linkToolName);
+    assert.equal((await client.request("tools/list")).result.tools.length, 2, "Link calls must wait while MCP stays responsive");
+    if (stopping) {
+      assert.equal(await client.finish(), ""); // No late link or signal-based termination.
+      assert.deepEqual(await readdir(registryPath(build)), []);
+      await assert.rejects(fetch(url));
+    } else {
+      await writeFile(join(build.storage, "test-resume"), "ready");
+      assert.deepEqual((await client.receive(100)).result.structuredContent, { url });
+      assert.deepEqual((await client.receive(101)).result.structuredContent, { url });
+      assert.equal((await readdir(registryPath(build))).length, 1);
+      assert.equal((await fetch(url)).status, 200);
+      assert.equal(await client.finish(), "");
+    }
+  });
+}
+
+async function manualPanel(build, nodeArgs = []) {
+  const processHandle = spawn(process.execPath, [...nodeArgs, build.entrypoint, "--settings"], {
     cwd: build.cwd, stdio: ["ignore", "pipe", "ignore"],
   });
   const closed = once(processHandle, "close");
@@ -507,12 +557,10 @@ test("standalone panel protects confirmed credential changes and reveals only th
   const fixtureServer = await fixture(t, (_req, res) => res.end());
   const build = await isolatedBuild(t);
   const { url } = await manualPanel(build);
-  const record = await waitForPanel(build);
   assert.notEqual(new URL(url).port, new URL(fixtureServer.url).port);
-  assert.equal(record.mode, "standalone");
   const client = await openServer(t, build);
-  assert.equal(await panelUrl(client), url);
-  assert.equal((await readdir(join(build.storage, "runtime"))).some((name) => name.startsWith("panel-renew-")), false);
+  const embedded = await panelUrl(client);
+  assert.notEqual(embedded, url);
   const getWrongHost = () => new Promise((resolve, reject) => {
     get(url, { headers: { Host: "unknown.example.test" } }, (res) => {
       res.resume(); resolve(res.statusCode);
@@ -521,6 +569,7 @@ test("standalone panel protects confirmed credential changes and reveals only th
   assert.equal(await getWrongHost(), 403);
   assert.equal((await fetch(new URL("save", url))).status, 405);
   assert.equal((await postForm(url, "save", {}, "https://foreign.example.test")).status, 403);
+  assert.equal((await postForm(url, "save", {}, new URL(embedded).origin)).status, 403);
   assert.equal((await postForm(url, "save", {}, null)).status, 403);
   assert.equal((await postForm(url, "save", { value: "a".repeat(300_000) })).status, 413);
   assert.equal((await postForm(url, "save", { ticket: "unconfirmed" })).status, 409);
@@ -541,6 +590,7 @@ test("standalone panel protects confirmed credential changes and reveals only th
   assert.equal((await fetch(new URL("reveal", url))).status, 405);
   assert.equal((await postForm(url, "reveal", { alias: "sample" }, null)).status, 403);
   assert.equal((await postForm(url, "reveal", { alias: "sample" }, "https://foreign.example.test")).status, 403);
+  assert.equal((await postForm(url, "reveal", { alias: "sample" }, new URL(embedded).origin)).status, 403);
   const revealed = await postForm(url, "reveal", { alias: "sample" });
   assert.equal(revealed.status, 200);
   assert.equal(revealed.headers.get("cache-control"), "no-store");
@@ -560,6 +610,7 @@ test("standalone panel protects confirmed credential changes and reveals only th
   assert.equal((await postForm(url, "reveal", { alias: "sample" })).status, 404);
   assert.deepEqual((await readdir(historyPath(build))).sort(), ["1.json", "2.json", "3.json"]);
   assert.equal(await client.finish(), "");
+  assert.equal((await fetch(url)).status, 200);
 });
 
 test("panel saves update two running MCP instances without changing discovery or an in-flight request", limitTime, async (t) => {
@@ -571,18 +622,23 @@ test("panel saves update two running MCP instances without changing discovery or
     else { res.setHeader("Content-Type", "text/plain"); res.end(req.url); }
   });
   const [first, second, isolated] = await Promise.all([openServer(t, build), openServer(t, build), openServer(t)]);
-  const record = await waitForPanel(build); // No link call was needed to start it.
+  await waitFor(async () => {
+    const folder = registryPath(build);
+    const files = (await readdir(folder).catch(() => [])).filter((name) => name.startsWith("panel-"));
+    const ports = await Promise.all(files.map((file) => readFile(join(folder, file), "utf8")));
+    return files.length === 2 && ports.every((port) => Number(port) > 0);
+  });
   const [firstUrl, secondUrl] = await Promise.all([panelUrl(first), panelUrl(second)]);
-  assert.equal(firstUrl, record.url);
-  assert.equal(secondUrl, firstUrl);
-  assert.equal((await manualPanel(build)).url, firstUrl);
+  const { url: standalone } = await manualPanel(build);
+  assert.equal(new Set([firstUrl, secondUrl, standalone]).size, 3);
   const list = (await first.request("tools/list")).result.tools;
   readResult(await second.call(), "endpoint_not_configured");
   await saveOrdinary(firstUrl, { endpoint: `${api.url}/before`, httpBodyLimitBytes: "2" });
   const inFlight = first.call();
   await started.promise;
   const old = await formTicket(await review(firstUrl, ordinaryForm({ endpoint: `${api.url}/obsolete` })));
-  await saveOrdinary(firstUrl, { endpoint: `${api.url}/after`, httpBodyLimitBytes: "32", timeoutMs: "10000",
+  assert.equal((await postForm(secondUrl, "save", { ticket: old })).status, 409, "Tickets belong to the panel that issued them");
+  await saveOrdinary(secondUrl, { endpoint: `${api.url}/after`, httpBodyLimitBytes: "32", timeoutMs: "10000",
     returnResponseHeaderValues: false, allowedResponseHeaders: "content-type, set-cookie" });
   assert.equal((await postForm(firstUrl, "save", { ticket: old })).status, 409);
   activeResponse.end("old");
@@ -597,29 +653,33 @@ test("panel saves update two running MCP instances without changing discovery or
     assert.deepEqual((await client.request("tools/list")).result.tools, list);
   }
   readResult(await isolated.call(), "endpoint_not_configured");
-  await saveOrdinary(firstUrl, {});
+  await saveOrdinary(standalone, {});
+  readResult(await first.call(), "endpoint_not_configured");
   readResult(await second.call(), "endpoint_not_configured");
   assert.equal((await first.call({ command: "not accepted" }, linkToolName)).error.code, -32602);
-  await Promise.all([first.finish(), second.finish(), isolated.finish()]);
+  const connection = connect(Number(new URL(firstUrl).port), "127.0.0.1");
+  t.after(() => connection.destroy());
+  await once(connection, "connect");
+  const disconnected = once(connection, "close");
+  assert.equal(await first.finish(), "");
+  await disconnected;
+  await assert.rejects(fetch(firstUrl));
+  assert.equal((await fetch(secondUrl)).status, 200);
+  assert.equal((await fetch(standalone)).status, 200);
+  assert.equal((await readdir(registryPath(build))).length, 2);
+  await Promise.all([second.finish(), isolated.finish()]);
 });
 
-test("panel reads and link restarts never recover settings; MCP recovers without reconnecting", { timeout: 15_000 }, async (t) => {
+test("panel reads and link lookups never recover settings; MCP recovers without reconnecting", { timeout: 15_000 }, async (t) => {
   const build = await isolatedBuild(t);
   const api = await fixture(t, (_req, res) => res.end("fixture"));
   const first = await openServer(t, build);
-  let url = await panelUrl(first);
+  const url = await panelUrl(first);
   await saveOrdinary(url, { endpoint: api.url });
   assert.equal(readResult(await first.call()).body, "fixture");
-  const old = await readPanelStatus(build);
   await unlink(settingsPath(build));
   assert.equal((await fetch(url)).status, 503);
-  assert.deepEqual(await (await fetch(new URL("health", url))).json(), { instanceId: old.instanceId });
   assert.equal(await panelUrl(first), url);
-  await stopTestPanel(old);
-  assert.equal((await readPanelStatus(build)).instanceId, old.instanceId, "A missed keep-alive does not restart the panel");
-  url = await panelUrl(first);
-  assert.notEqual((await readPanelStatus(build)).instanceId, old.instanceId);
-  assert.equal((await fetch(url)).status, 503);
   await assert.rejects(readFile(settingsPath(build)), { code: "ENOENT" });
   assert.deepEqual(await readdir(historyPath(build)), ["1.json"]);
   readResult(await first.call(), "endpoint_not_configured");
@@ -639,41 +699,51 @@ test("panel reads and link restarts never recover settings; MCP recovers without
   assert.match(await first.finish(), /replaced with a saved revision/);
 });
 
-test("directly edited panel destinations are blocked without changing settings; a bad link record does not weaken the block", limitTime, async (t) => {
+test("all registered panel destinations are blocked in forms and HTTP without changing settings", limitTime, async (t) => {
   const api = await fixture(t, (_req, res) => res.end("unrelated api"));
   const build = await isolatedBuild(t);
   const client = await openServer(t, build);
+  const other = await openServer(t, build, legacyProtocolVersion);
   const url = await panelUrl(client);
-  const port = new URL(url).port;
-  const record = await readPanelStatus(build);
-  await writeSettings(build, { endpoint: `http://localhost:${port}/reveal`, httpBodyLimitBytes: 812 });
-  const active = await readFile(settingsPath(build), "utf8");
-  await writeFile(statusPath(build), "invalid status record");
+  const secondUrl = await panelUrl(other);
+  const { url: manual } = await manualPanel(build);
+  const draft = await formTicket(await review(url, ordinaryForm({ endpoint: api.url })));
+  const newBinding = await reservePanel(build.storage);
   try {
+    await newBinding.publish(Number(new URL(api.url).port));
+    assert.equal((await postForm(url, "save", { ticket: draft })).status, 400, "Confirmation must recheck new bindings");
+  } finally { await newBinding.release(); }
+  for (const panel of [url, secondUrl, manual]) {
+    const port = new URL(panel).port;
+    const endpoint = `http://localhost:${port}/`;
+    assert.equal((await review(url, ordinaryForm({ endpoint }))).status, 400);
+    await writeSettings(build, { endpoint, httpBodyLimitBytes: 812 });
+    const active = await readFile(settingsPath(build), "utf8");
     const blocked = readResult(await client.call({ maxResponseBodyBytes: 5, returnResponseHeaderValues: false }), "endpoint_not_allowed");
     assertAbsentResponse(blocked);
     assert.equal(blocked.responseTimeMs, null);
     assert.equal(blocked.bodyPolicy.limitBytes, 812);
     assert.equal(blocked.headerPolicy.valuesEnabled, true);
     assert.equal(await readFile(settingsPath(build), "utf8"), active);
-  } finally { await writeFile(statusPath(build), JSON.stringify(record)); }
+  }
   assert.equal(await panelUrl(client), url);
   await saveOrdinary(url, { endpoint: api.url });
   assert.equal(readResult(await client.call()).body, "unrelated api");
   assert.equal(await client.finish(), "");
+  assert.equal(await other.finish(), "");
 });
 
-test("link discovery replaces an unrelated service on a stale recorded port without stopping it", limitTime, async (t) => {
-  const unrelated = await fixture(t, (_req, res) => res.end('{"instanceId":"unexpected"}'));
+test("standalone expiry closes only its own listener", limitTime, async (t) => {
   const build = await isolatedBuild(t);
-  await mkdir(join(build.storage, "runtime"), { recursive: true });
-  await writeFile(statusPath(build), JSON.stringify({ url: `${unrelated.url}/`, mode: "managed", pid: process.pid,
-    instanceId: "deadbeef-0000-4000-8000-000000000000" }));
   const client = await openServer(t, build);
   const url = await panelUrl(client);
-  assert.notEqual(url, `${unrelated.url}/`);
-  assert.equal((await fetch(unrelated.url)).status, 200);
-  assert.ok(unrelated.requests.some(([, path]) => path === "/health"));
+  const clock = "const schedule = setTimeout; globalThis.setTimeout = (fn, ms, ...rest) => schedule(fn, ms === 300000 ? 500 : ms, ...rest);";
+  const standalone = await manualPanel(build, ["--import", `data:text/javascript,${encodeURIComponent(clock)}`]);
+  assert.notEqual(standalone.url, url);
+  assert.deepEqual(await standalone.closed, [0, null]);
+  await assert.rejects(fetch(standalone.url));
+  assert.equal((await fetch(url)).status, 200);
+  assert.equal((await readdir(registryPath(build))).length, 1);
   assert.equal(await client.finish(), "");
 });
 
@@ -681,15 +751,24 @@ test("panel publication failure does not disable the HTTP tool or advertise an u
   const api = await fixture(t, (_req, res) => res.end("available"));
   const build = await isolatedBuild(t);
   await writeSettings(build, { endpoint: api.url });
-  await mkdir(statusPath(build), { recursive: true });
-  const client = await openServer(t, build);
+  await instrumentPanelStartup(build);
+  const other = await openServer(t, build);
+  const otherUrl = await panelUrl(other);
+  const client = await openServer(t, { ...build, env: { TEST_PANEL_STARTUP: "fail" } });
   assert.deepEqual((await client.request("tools/list")).result.tools.map(({ name }) => name), [httpToolName, linkToolName]);
   const link = (await client.call({}, linkToolName)).result;
   assert.equal(link.isError, true);
   assert.equal(link.structuredContent, undefined);
   assert.match(link.content[0].text, /node dist\/index\.js --settings/);
   assert.equal(readResult(await client.call()).body, "available");
+  await unlink(settingsPath(build));
+  await writeFile(join(build.storage, "test-resume"), "ready");
+  const recovered = await panelUrl(client);
+  assert.notEqual(recovered, otherUrl);
+  assert.equal((await fetch(recovered)).status, 503);
+  await assert.rejects(readFile(settingsPath(build)), { code: "ENOENT" });
   assert.equal(await client.finish(), "");
+  assert.equal(await other.finish(), "");
 });
 
 test("MCP 2026 discovery lists both tools without an endpoint and keeps diagnostics off stdout", { timeout: 5_000 }, async (t) => {
@@ -1844,7 +1923,7 @@ test("managed credential preflight preserves error precedence and does not conne
   assert.equal(await client.finish(), "");
 });
 
-test("managed responses omit all occurrences of a matching header name and keep other policy rules", limitTime, async (t) => {
+test("responses omit header names matching any saved credential and keep other policy rules", limitTime, async (t) => {
   const tls = localhostCertificate();
   const api = await fixture(t, (_req, res) => {
     res.writeHead(200, ["x-mixed-marker", "first", "X-MiXeD-Marker", "second", "X-NORMALIZED-MARKER", "third",
@@ -1857,14 +1936,12 @@ test("managed responses omit all occurrences of a matching header name and keep 
     endpoint: api.url, credentials: { mixed: profile("MiXeD"), normalized: profile("normalized-marker") },
     allowedResponseHeaders: ["x-mixed-marker", "x-normalized-marker", "x-safe"],
   } });
-  const ordinary = readResult(await client.call());
-  assert.equal(ordinary.headers["x-mixed-marker"], "first, second");
-  assert.equal(ordinary.headers["x-normalized-marker"], "third");
   for (const returnResponseHeaderValues of [true, false]) {
-    for (const [credentialAlias, omitted] of [["mixed", "x-mixed-marker"], ["normalized", "x-normalized-marker"]]) {
-      const data = readResult(await client.call({ credentialAlias, returnResponseHeaderValues }));
-      assert.equal(Object.hasOwn(data.headers, omitted), false);
-      assert.equal(data.headerPolicy.allowedNames.includes(omitted), credentialAlias === "mixed");
+    for (const credential of [{}, { credentialAlias: "mixed" }, { credentialAlias: "normalized" }]) {
+      const data = readResult(await client.call({ ...credential, returnResponseHeaderValues }));
+      assert.equal(Object.hasOwn(data.headers, "x-mixed-marker"), false);
+      assert.equal(Object.hasOwn(data.headers, "x-normalized-marker"), false);
+      assert.deepEqual(data.headerPolicy.allowedNames, ["x-mixed-marker", "x-safe"]);
       assert.equal(data.headers["set-cookie"].reason, "protected_header");
       assert.equal(data.headers["x-unlisted"].reason, returnResponseHeaderValues ? "not_allowlisted" : "values_disabled");
       if (returnResponseHeaderValues) assert.equal(data.headers["x-safe"], "first, second");
@@ -1875,7 +1952,32 @@ test("managed responses omit all occurrences of a matching header name and keep 
   assert.equal(await client.finish(), "");
 });
 
-test("managed reads omit incomplete bodies and fields whose literal would survive redaction", limitTime, async (t) => {
+test("plain HTTP without an alias redacts saved raw, HTML-escaped, and JSON-escaped credentials", limitTime, async (t) => {
+  const token = "synthetic-bearer-redaction";
+  const password = 'synthetic<&"redaction';
+  const escaped = "synthetic&lt;&amp;&quot;redaction";
+  const api = await fixture(t, (req, res) => {
+    assert.equal(req.headers.authorization, undefined);
+    res.writeHead(200, { "Content-Type": "text/plain", "X-Reflection": token });
+    res.end(`safe ${password} | ${escaped} | ${JSON.stringify(password)} | ${token} end`);
+  });
+  const origin = `https://${new URL(api.url).host}`;
+  const client = await openServer(t, { settings: {
+    endpoint: api.url, allowedResponseHeaders: ["x-reflection", `x-${token}`],
+    credentials: { bearer: { mode: "bearer", origin, token },
+      basic: { mode: "basic", origin, username: "synthetic-basic-user", password } },
+  } });
+  const data = readResult(await client.call());
+  assert.equal(data.body, 'safe [REDACTED] | [REDACTED] | "[REDACTED]" | [REDACTED] end');
+  assert.equal(data.headers["x-reflection"], "[REDACTED]");
+  assert.deepEqual(data.headerPolicy.allowedNames, ["x-reflection"]);
+  const partial = readResult(await client.call({ maxResponseBodyBytes: 10 }), "body_limit_exceeded");
+  assert.equal(partial.body, null);
+  assert.equal(partial.headers["x-reflection"], "[REDACTED]");
+  assert.equal(await client.finish(), "");
+});
+
+test("reads omit incomplete bodies and fields whose literal would survive redaction", limitTime, async (t) => {
   const tls = localhostCertificate();
   const target = await fixture(t, (_req, res) => res.end());
   const api = await fixture(t, (req, res) => {
@@ -1892,11 +1994,12 @@ test("managed reads omit incomplete bodies and fields whose literal would surviv
   }, tls);
   const build = await isolatedBuild(t);
   const profile = (key) => ({ mode: "apiKey", origin: api.url, headerName: "X-Fixture", key });
-  const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert), settings: {
+  const settings = {
     endpoint: api.url, credentials: { selected: { mode: "bearer", origin: api.url, token: "fixture-read" },
-      marker: profile("[REDACTED]"), boundary: profile("x["), limited: profile("fixture-limited") },
+      boundary: profile("x["), limited: profile("fixture-limited") },
     allowedResponseHeaders: ["x-reflected", "x-fixture-read", "location"],
-  } });
+  };
+  const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert), settings });
   const cut = readResult(await client.call({ credentialAlias: "selected", query: [["cut", ""]] }), "response_read_failed");
   assert.equal(cut.code, 206);
   assert.equal(cut.body, null);
@@ -1912,12 +2015,14 @@ test("managed reads omit incomplete bodies and fields whose literal would surviv
   assert.equal(limited.code, 200);
   assert.equal(limited.headers["x-reflected"], "[REDACTED]");
   assert.equal(limited.body, null);
-  for (const credentialAlias of ["marker", "boundary"]) {
-    const data = readResult(await client.call({ credentialAlias }));
-    assert.equal(data.body, null);
-    assert.equal(Object.hasOwn(data.headers, "x-reflected"), false);
-    assert.equal(data.headers["content-type"].reason, "not_allowlisted");
-  }
+  const boundary = readResult(await client.call({ credentialAlias: "boundary" }));
+  assert.equal(boundary.body, null);
+  assert.equal(Object.hasOwn(boundary.headers, "x-reflected"), false);
+  assert.equal(boundary.headers["content-type"].reason, "not_allowlisted");
+  await writeSettings(build, { ...settings, credentials: { ...settings.credentials, marker: profile("[REDACTED]") } });
+  const marker = readResult(await client.call({ credentialAlias: "selected", query: [["redirect", ""]] }));
+  assert.equal(marker.code, 307);
+  assert.equal(marker.body, null);
   assert.equal(api.requests.length, 5); // No retry on the truncated response.
   assert.equal(await client.finish(), "");
 });

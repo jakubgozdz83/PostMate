@@ -6,6 +6,10 @@ import { TextDecoder } from "node:util";
 // This is a Node launch setting, not a PostMate setting or an MCP argument.
 export const verifyTlsAtStartup = process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0";
 
+export const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (char) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+})[char]);
+
 /**
  * @param {string} input
  * @returns {string | undefined}

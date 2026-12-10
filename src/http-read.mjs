@@ -97,11 +97,11 @@ function hasNoBody(code, response) {
  * @param {AbortSignal} hostSignal
  * @param {{method: string, path: string, body?: Uint8Array}} wire
  * @param {(address: string, port: number, signal: AbortSignal) => Promise<boolean>} allowDestination
- * @param {(text: string) => boolean} [matchesCredential] Only present for managed requests.
- * @param {boolean} [verifyTls]
+ * @param {{matchesCredential?: (text: string) => boolean, verifyTls?: boolean, requireHttps?: boolean}} [policy]
  * @returns {Promise<{code: number | null, headerValues: [string, string][] | null, body: string | null, responseTimeMs: number, failure: ReadFailure | null, causeCode?: string}>}
  */
-export async function readHttp(endpoint, options, hostSignal, wire, allowDestination, matchesCredential, verifyTls = true) {
+export async function readHttp(endpoint, options, hostSignal, wire, allowDestination, policy = {}) {
+  const { matchesCredential, verifyTls = true, requireHttps = false } = policy;
   hostSignal.throwIfAborted();
   const url = new URL(endpoint);
   const deadline = new AbortController();
@@ -144,7 +144,7 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
     signal.throwIfAborted();
     const host = socketHostname(url);
     const secure = url.protocol === "https:";
-    if (matchesCredential && !secure) return finish("connection_failed");
+    if (requireHttps && !secure) return finish("connection_failed");
     const port = Number(url.port || (secure ? 443 : 80));
     socket = connect({ host, port, signal });
     // The socket can fail while checking local state, before ClientRequest owns it.

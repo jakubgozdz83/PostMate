@@ -11,7 +11,7 @@ See the [project README](../README.md) for setup, [private CA certificates and l
 
 ## Features and planned work
 
-Read and write methods, request formats, and the input buffer are described in the [`http_request` contract](../spec/201_spec-tool-read-only-http-requests.md). The [authentication specification](../spec/203_spec-tool-http-authentication.md) covers alias selection, pre-send checks, and literal response redaction. cURL export remains a separate [Phase 2](../spec/200_spec-design-phase-2-general-http-client-and-user-approval.md) item; see the [roadmap](../ROADMAP.md) for progress.
+Read and write methods, request formats, and the input buffer are described in the [`http_request` contract](../spec/201_spec-tool-read-only-http-requests.md). The [authentication specification](../spec/203_spec-tool-http-authentication.md) covers alias selection, pre-send checks, and literal response redaction. See the [roadmap](../ROADMAP.md) for upcoming work.
 
 ## Keeping the documentation current
 

@@ -1,7 +1,7 @@
 import { ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
 import type { Server, Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { managedCredential } from "./http-authentication.js";
+import { credentialRedaction, managedCredential } from "./http-authentication.js";
 import type { CredentialRedaction } from "./http-authentication.js";
 import { readHttp } from "./http-read.mjs";
 import { httpRequestSchema, parseHttpRequestArguments } from "./http-request-config.js";
@@ -10,8 +10,9 @@ import { defaultAllowedResponseHeaders, defaultSettings, protectedResponseHeader
 import { matchesHttpsOrigin, verifyTlsAtStartup } from "./node-runtime.mjs";
 import { validRequestHeaders } from "./read-config.js";
 import type { ReadOptions } from "./read-config.js";
-import { manualSettings } from "./settings-panel.mjs";
-import type { panelDestinationGuard, settingsPanelManager } from "./settings-panel.mjs";
+import { manualSettings } from "./local-settings-panel.mjs";
+import type { createSettingsPanel } from "./local-settings-panel.mjs";
+import type { panelDestinationGuard } from "./panel-registry.mjs";
 import type { settingsStore } from "./settings-store.mjs";
 
 export const settingsInstructions = "When the user needs to configure the API endpoint, change settings, or manage credentials, call get_settings_ui_url and share the returned local link. Never ask for credentials in the conversation. Do not forward the panel or expose it on another interface.";
@@ -119,7 +120,7 @@ function toolResult(
 export function registerHttpHandlers(
   server: Server,
   store: ReturnType<typeof settingsStore>,
-  panel: ReturnType<typeof settingsPanelManager>,
+  panel: ReturnType<typeof createSettingsPanel>,
   allowDestination: ReturnType<typeof panelDestinationGuard>,
 ) {
   server.setRequestHandler("tools/list", () => ({ tools: [httpTool, linkTool] }));
@@ -146,21 +147,22 @@ export function registerHttpHandlers(
     const httpDefaults = { timeoutMs, returnResponseHeaderValues, maxResponseBodyBytes: httpBodyLimitBytes };
     const allowedHeaders = new Set<string>(settings.allowedResponseHeaders);
     if (loaded.kind !== "ok") return toolResult(httpDefaults, allowedHeaders, "settings_unavailable");
+    const redaction = credentialRedaction(settings.credentials);
+    const fail = (kind: PreflightFailure) => toolResult(httpDefaults, allowedHeaders, kind, redaction);
     if (endpoint === undefined) {
-      return toolResult(httpDefaults, allowedHeaders, "endpoint_not_configured");
+      return fail("endpoint_not_configured");
     }
 
     const args = parseHttpRequestArguments(input, httpBodyLimitBytes);
     const outgoing = args && prepareHttpRequest(endpoint, args, httpBodyLimitBytes);
-    if (!args || !outgoing) return toolResult(httpDefaults, allowedHeaders);
+    if (!args || !outgoing) return fail("invalid_arguments");
 
     let managed: ReturnType<typeof managedCredential> | undefined;
     if (args.credentialAlias !== undefined) {
       const alias = args.credentialAlias;
       const profile = Object.hasOwn(settings.credentials, alias) ? settings.credentials[alias] : undefined;
-      if (!profile) return toolResult(httpDefaults, allowedHeaders, "credential_not_found");
+      if (!profile) return fail("credential_not_found");
       const selected = managedCredential(profile);
-      const fail = (kind: PreflightFailure) => toolResult(httpDefaults, allowedHeaders, kind, selected.redaction);
       if (!matchesHttpsOrigin(endpoint, profile.origin)) return fail("credential_origin_mismatch");
       const name = selected.name.toLowerCase();
       const containsHeader = (headers: Record<string, string> = {}) => Object.keys(headers).some((key) => key.toLowerCase() === name);
@@ -176,8 +178,10 @@ export function registerHttpHandlers(
       maxResponseBodyBytes: args.maxResponseBodyBytes ?? httpDefaults.maxResponseBodyBytes,
       returnResponseHeaderValues: args.returnResponseHeaderValues ?? httpDefaults.returnResponseHeaderValues,
     };
-    const response = await readHttp(endpoint, options, signal, outgoing.wire, allowDestination, managed?.redaction.matches, verifyTlsAtStartup);
-    if (response.failure === "endpoint_not_allowed") return toolResult(httpDefaults, allowedHeaders, response.failure, managed?.redaction);
-    return toolResult(options, allowedHeaders, response, managed?.redaction);
+    const response = await readHttp(endpoint, options, signal, outgoing.wire, allowDestination, {
+      matchesCredential: redaction?.matches, verifyTls: verifyTlsAtStartup, requireHttps: managed !== undefined,
+    });
+    if (response.failure === "endpoint_not_allowed") return fail(response.failure);
+    return toolResult(options, allowedHeaders, response, redaction);
   });
 }

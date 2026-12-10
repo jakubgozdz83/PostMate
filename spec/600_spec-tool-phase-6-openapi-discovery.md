@@ -1,9 +1,9 @@
 ---
-title: 'Phase 3: OpenAPI Discovery'
+title: 'Phase 6: OpenAPI Discovery'
 date_created: 2026-11-30
 ---
 
-# Phase 3: OpenAPI Discovery
+# Phase 6: OpenAPI Discovery
 
 **Status:** TO-BE
 
@@ -24,4 +24,4 @@ Prefer documented examples, then generate templates for a supported subset of sc
 
 ## Follow-up: Extend import after the local flow is working
 
-Add explicitly approved URL imports and external `$ref` references through controlled loaders. Restrict local reads to the approved directory. Do not forward API credentials when fetching remote specs or references. This follow-up does not block completion of the local flow or the start of Phase 4.
+Add explicitly approved URL imports and external `$ref` references through controlled loaders. Restrict local reads to the approved directory. Do not forward API credentials when fetching remote specs or references. This follow-up does not block completion of the local flow or the start of Phase 7.

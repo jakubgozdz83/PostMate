@@ -22,6 +22,8 @@ Notable changes to PostMate are recorded here.
 
 ### Changed
 
+- Run an independent loopback settings panel inside each MCP process and close it on stdio shutdown. Standalone mode has its own five-minute listener. Keep settings shared and block direct API requests to all registered panel listeners from the same installation.
+- Redact known saved credential values in `http_request` responses even without an alias, including the HTML- and JSON-escaped forms. Omit incomplete response bodies when saved credentials are present.
 - Report actionable DNS, connection, TLS, and HTTP response failures from `http_request`, with an allowlisted Node.js `error.causeCode` when available. Preserve the status and filtered response data rather than exposing raw exceptions.
 - Document `NODE_EXTRA_CA_CERTS` for trusting a private CA in the MCP launch environment. Honor `NODE_TLS_REJECT_UNAUTHORIZED=0` for local development, including calls with managed credentials. Keep the HTTPS origin check and response redaction in that mode.
 - Rename the settings revision directory to `settings-history/` and migrate existing revisions without changing their order.

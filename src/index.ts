@@ -3,11 +3,12 @@ import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/s
 import packageMetadata from "../package.json" with { type: "json" };
 import { httpInputBufferSize } from "./http-request.mjs";
 import { localData } from "./local-files.mjs";
+import { createSettingsPanel, runStandaloneSettings, standaloneSettingsRequested, warnSettings } from "./local-settings-panel.mjs";
 import { maxHttpBodyBytes } from "./local-settings.js";
 import { reportMcpError, reportStartupError } from "./node-runtime.mjs";
+import { panelDestinationGuard } from "./panel-registry.mjs";
 import { registerHttpHandlers, settingsInstructions } from "./read-tool.js";
 import { serverConfigSchema } from "./schemas.js";
-import { panelDestinationGuard, runSettingsPanel, settingsLaunchMode, settingsPanelManager, warnSettings } from "./settings-panel.mjs";
 import { settingsStore } from "./settings-store.mjs";
 import { stdioInput } from "./stdio-input.mjs";
 
@@ -15,14 +16,13 @@ async function start() {
   // Node provides import.meta.url; the TypeScript ES-only lib does not declare it.
   const entryUrl = (import.meta as { url: string }).url;
   const directory = localData(entryUrl);
-  const mode = settingsLaunchMode();
-  if (mode) return runSettingsPanel(directory, mode);
+  if (standaloneSettingsRequested()) return runStandaloneSettings(directory);
 
   try {
     const maxBufferSize = httpInputBufferSize(maxHttpBodyBytes);
     if (maxBufferSize === undefined) return reportStartupError("startup failed");
     const store = settingsStore(directory, warnSettings);
-    const panel = settingsPanelManager(directory, entryUrl);
+    const panel = createSettingsPanel(directory, store);
     const allowDestination = panelDestinationGuard(directory);
     const initial = await store.recover();
     if (initial.kind !== "ok") warnSettings("Settings could not be read or recovered.");
@@ -42,7 +42,7 @@ async function start() {
       onerror: reportMcpError,
     });
     const close = transport.onclose;
-    transport.onclose = () => { panel.close(); input.close(); close?.(); };
+    transport.onclose = () => { void panel.close(); input.close(); close?.(); };
     input.start();
     void panel.url();
   } catch {

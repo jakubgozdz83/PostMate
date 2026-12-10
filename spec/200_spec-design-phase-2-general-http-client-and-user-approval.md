@@ -23,12 +23,8 @@ Build on the first read to support general HTTP requests.
 
 ## Support common authentication
 
-[203 — HTTP authentication](203_spec-tool-http-authentication.md) preserves the No Auth default and lets `http_request` select a saved Bearer Token, Basic Auth, or header API key profile for its trusted HTTPS origin. OAuth 2.0 token acquisition and AWS SigV4 are outside Phase 2.
-
-## Export individual requests to cURL
-
-Produce copyable commands with placeholders for credentials and without sensitive values.
+[203 — HTTP authentication](203_spec-tool-http-authentication.md) preserves the No Auth default and lets `http_request` select a saved Bearer Token, Basic Auth, or header API key profile for its trusted HTTPS origin. [Phase 4 — Advanced HTTP authentication](400_spec-design-phase-4-advanced-http-authentication.md) covers OAuth 2.0, Digest Auth, and the conditional AWS SigV4 follow-up.
 
 ## Exit criterion
 
-Integration tests verify all seven HTTP methods and the request formats defined in [201](201_spec-tool-read-only-http-requests.md). The local settings UI, HTTP authentication, and cURL export have separate acceptance criteria.
+Integration tests verify all seven HTTP methods and the request formats defined in [201](201_spec-tool-read-only-http-requests.md). The local settings UI and HTTP authentication have separate acceptance criteria.
