@@ -9,7 +9,19 @@ export const maxHttpBodyBytes = 16_777_216;
 export const bodyBytes = z.number().int().min(1).max(maxHttpBodyBytes);
 export const defaultAllowedResponseHeaders = ["content-type", "retry-after", "date"] as const;
 export { protectedResponseHeaders };
-export const alias = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/);
+export const alias = z.string().regex(/^[A-Za-z0-9 _-]{1,255}$/);
+
+export function aliasRecord<T extends z.ZodType>(value: T) {
+  // Zod's record parser drops __proto__. Validate the entries as a Map,
+  // then create own properties without invoking any object setters.
+  return z.custom<Record<string, unknown>>((input) => {
+    if (input === null || typeof input !== "object") return false;
+    const prototype = Object.getPrototypeOf(input);
+    return prototype === Object.prototype || prototype === null;
+  }).transform((input) => new Map(Object.entries(input)))
+    .pipe(z.map(alias, value)).transform((entries) => Object.fromEntries(entries));
+}
+
 const endpoint = z.string().max(8_192).transform((raw, ctx) => {
   const url = !raw.includes("?") && parseReadEndpoint(raw);
   if (url) return url;
@@ -104,7 +116,7 @@ export const tlsSettings = z.strictObject({
 
 export const settingsSchema = ordinarySettings.extend({
   ...tlsSettings.shape,
-  credentials: z.record(alias, credential).default({})
+  credentials: aliasRecord(credential).default({})
     .refine((profiles) => Object.keys(profiles).length <= 64 && distinctOAuthCallbacks(Object.values(profiles))),
 });
 export type Settings = z.infer<typeof settingsSchema>;

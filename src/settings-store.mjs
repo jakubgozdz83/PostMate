@@ -3,7 +3,7 @@ import { lstat, mkdir, readdir, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { atomicWrite, processExists, readOptional, removeOptional, syncDirectory, withLocalLock } from "./local-files.mjs";
-import { alias, defaultSettings, isOAuthProfile, persistedSettingsSchema, settingsSchema } from "./local-settings.js";
+import { aliasRecord, defaultSettings, isOAuthProfile, persistedSettingsSchema, settingsSchema } from "./local-settings.js";
 
 const active = "settings.json";
 const prepared = ".settings-prepared";
@@ -13,7 +13,7 @@ const revisionsFile = ".settings-credential-revisions";
 const retain = 5;
 const json = (data) => `${JSON.stringify(data, null, 2)}\n`;
 const snapshotStamp = (n, raw) => createHash("sha256").update(`${n}\0`).update(raw).digest("hex");
-const revisionsSchema = z.record(alias, z.string().min(1).max(64));
+const revisionsSchema = aliasRecord(z.string().min(1).max(64));
 const revisionsLedger = z.strictObject({ fingerprint: z.string(), revisions: revisionsSchema });
 const journal = z.strictObject({ revision: z.number().int().min(1), settings: settingsSchema, revisions: revisionsSchema.optional() });
 const persistedJournal = journal.extend({ settings: persistedSettingsSchema });

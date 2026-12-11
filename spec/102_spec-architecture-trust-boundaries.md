@@ -24,7 +24,7 @@ Define the baseline rules for what can enter or leave the local Model Context Pr
 
 ## Historical prototype credential metadata contracts
 
-These original metadata schemas can be validated independently. They are not live MCP inputs or a credential store, and validation does not look up any alias or read an environment variable. [202](202_spec-design-local-settings-ui.md#settings-file-fields) and [203](203_spec-tool-http-authentication.md#interfaces-and-data-contracts) describe the live settings and tool contracts.
+These original metadata schemas can be validated independently. They are not live MCP inputs or a credential store, and validation does not look up any alias or read an environment variable. The prototype retains its original alias syntax below. [202](202_spec-design-local-settings-ui.md#settings-file-fields) and [203](203_spec-tool-http-authentication.md#interfaces-and-data-contracts) describe the live settings and tool contracts.
 
 ### `credentialProfilesSchema`
 

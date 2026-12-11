@@ -87,11 +87,12 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 **Exit criterion:** The same saved profile can be used with a different allowed HTTPS endpoint without editing the profile. Managed HTTP requests remain blocked, and a Digest write still requires an authenticated read at its own origin.
 
 ### Phase 8: OpenAPI Discovery 🧠
-*Use API descriptions to discover operations and prepare requests, not to grant access.*
+*Build a local collection hierarchy first, then use API descriptions to organize operations and prepare requests, not to grant access.*
 
 [Phase 8 specification](spec/800_spec-tool-phase-8-openapi-discovery.md)
 
-- [ ] Import and validate local specs
+- [ ] Create and browse persistent root collections and nested folders in the local settings panel
+- [ ] Import and validate local specs into a selected collection or folder
 - [ ] Prepare payloads and parameters
 - [ ] Extend import after the local flow is working (follow-up; does not block Phase 9)
 
@@ -100,7 +101,7 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 
 [Phase 9 specification](spec/900_spec-data-phase-9-local-first-collections-environments-and-export.md)
 
-- [ ] Add project-local collections and environments
+- [ ] Extend the Phase 8 collection hierarchy with project-local files and environments
 - [ ] Expose discoverable metadata
 - [ ] Export collections and requests
 - [ ] Add in-memory history and caching

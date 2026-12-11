@@ -29,6 +29,8 @@ Notable changes to PostMate are recorded here.
 
 ### Changed
 
+- Tell AI agents to leave the configured HTTP response body limit in place unless the user requests a per-call limit or a retry after a body-limit failure. Per-call overrides still cannot exceed the saved limit.
+- Allow credential profile aliases of 1–255 ASCII letters, digits, spaces, hyphens, or underscores in the settings panels and MCP tools. Existing aliases remain valid; case and spaces are preserved exactly.
 - Let users enter credentials directly in the interactive Add or Edit profile form. Review still shows only non-secret metadata, and credentials are submitted only on confirmation. Saved credentials are never prefilled.
 - Reuse saved credential profiles at a newly configured HTTPS API endpoint without replacing them. Both panels warn about sending credentials to the new destination, including via an active profile. Managed HTTP calls now return `credential_https_required`; Digest keeps separate challenge state for each origin, and OAuth provider settings are unchanged. Existing profiles load without migration, but older builds that require `origin` cannot read profiles written in the new format and must not share the settings directory.
 - **Breaking:** Rename the MCP settings-link tool from `get_settings_ui_url` to `settings` on both supported protocol versions. Update direct calls and reconnect the client after upgrading. The input, result, saved settings, and `http_request` contract are unchanged.

@@ -6,7 +6,7 @@ import { digestRequests } from "./digest-requests.js";
 import { credentialRedaction, managedCredential } from "./http-authentication.js";
 import type { CredentialRedaction } from "./http-authentication.js";
 import { readHttp } from "./http-read.mjs";
-import { httpRequestSchema, parseHttpRequestArguments } from "./http-request-config.js";
+import { httpRequestSchema, parseHttpRequestArguments, responseLimitInstructions } from "./http-request-config.js";
 import { prepareHttpRequest } from "./http-request.mjs";
 import { defaultAllowedResponseHeaders, defaultHttpBodyBytes, defaultSettings, isOAuthProfile, protectedResponseHeaders } from "./local-settings.js";
 import { URL, verifyTlsAtStartup } from "./node-runtime.mjs";
@@ -20,13 +20,15 @@ import type { settingsStore } from "./settings-store.mjs";
 
 const settingsToolName = "settings";
 const panelInstructions = `When the user needs to configure the API endpoint, change saved settings, or manage saved credentials, call ${settingsToolName} and share the returned local link. Never ask for credentials in the conversation. Do not forward the panel or expose it on another interface.`;
-export const settingsInstructions = `${panelInstructions} Use ${listProfilesTool.name} to discover saved profile aliases. Use ${selectProfileTool.name} only when the user explicitly asks to set or clear the default for this MCP instance.`;
+const settingsInstructions = `${panelInstructions} Use ${listProfilesTool.name} to discover saved profile aliases. Use ${selectProfileTool.name} only when the user explicitly asks to set or clear the default for this MCP instance.`;
+export const serverInstructions = `${settingsInstructions} For http_request: ${responseLimitInstructions}`;
 const headerHint = `Change returnResponseHeaderValues or allowedResponseHeaders in the PostMate settings panel for new calls. The default allowlist is ${defaultAllowedResponseHeaders.join(", ")}; an empty list omits all values. For a single call, returnResponseHeaderValues can enable allowlisted values or omit all values. Each placeholder explains why its value was omitted. Protected header values are never returned.`;
-const bodyHint = `Change httpBodyLimitBytes in the PostMate settings panel for new calls. The built-in default is ${defaultHttpBodyBytes} bytes (${defaultHttpBodyBytes / 1_048_576} MiB). For a single call, maxResponseBodyBytes can only lower the saved limit. The response limit counts bytes after HTTP decompression and before text decoding.`;
+const bodyHint = `Change httpBodyLimitBytes in the PostMate settings panel for new calls. The built-in default is ${defaultHttpBodyBytes} bytes (${defaultHttpBodyBytes / 1_048_576} MiB). ${responseLimitInstructions} The response limit counts bytes after HTTP decompression and before text decoding.`;
+const bodyLimitRetryHint = "Do not retry automatically; a write may already have changed state. On a user-requested retry, prefer omitting an earlier lower override to use the saved limit. If the call already used the saved limit, ask the user to request less data (for example, with pagination) or change the saved limit.";
 const timeoutHint = "Change timeoutMs in the PostMate settings panel for new calls, or pass timeoutMs for a single call (1 to 1800000 ms). The built-in default is 30000 ms.";
 const httpTool: Tool = {
   name: "http_request",
-  description: `Send an HTTP request to the saved API endpoint. Writes may change state. Omitting credentialAlias uses this MCP instance's active profile if set, including for writes. Pass null to send no managed credential for one call. Do not include secrets in tool arguments. ${settingsInstructions}`,
+  description: `Send an HTTP request to the saved API endpoint. Writes may change state. Omitting credentialAlias uses this MCP instance's active profile if set, including for writes. Pass null to send no managed credential for one call. Do not include secrets in tool arguments. ${responseLimitInstructions} ${settingsInstructions}`,
   annotations: { readOnlyHint: false },
   inputSchema: z.toJSONSchema(httpRequestSchema, { io: "input" }) as Tool["inputSchema"],
 };
@@ -70,7 +72,7 @@ type ResultOptions = Omit<ReadOptions, "headers">;
 function toolError(failure: Failure, options: ResultOptions, causeCode?: string) {
   const messages = {
     timeout: `Request timed out (effective timeout: ${options.timeoutMs} ms). ${timeoutHint}`,
-    body_limit_exceeded: `Response body exceeded the effective limit of ${options.maxResponseBodyBytes} bytes. ${bodyHint}`,
+    body_limit_exceeded: `Response body exceeded the effective limit of ${options.maxResponseBodyBytes} bytes. ${bodyHint} ${bodyLimitRetryHint}`,
     dns_lookup_failed: "PostMate could not resolve the API hostname. Check the configured hostname, DNS, or VPN connection.",
     connection_refused: "The API server refused the connection. Check that the service is running and listening on the configured port.",
     connection_unreachable: "The API server could not be reached. Check the network, VPN, and firewall.",

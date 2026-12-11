@@ -53,7 +53,7 @@ export function ProfileFields({ draft, editing, disabled, issue, change }: {
 }) {
   const hints: Partial<Record<string, string>> = {
     alias: editing ? "This name identifies the saved profile and cannot be changed here."
-      : "Choose a short name your AI agent can use to select this profile. Use 1–64 lowercase letters, digits, or hyphens. Start with a letter.",
+      : "Use 1–255 characters: letters A–Z or a–z, digits, spaces, hyphens, or underscores. Case and spaces are preserved.",
     headerName: "Enter the header name your API expects for its key, such as X-API-Key. Enter the key itself in the separate API key field.",
     authorizationUrl: "Enter the HTTPS address your provider gives you for the browser sign-in step. Do not include passwords, tokens, or secrets in the address.",
     tokenUrl: "Enter the HTTPS address your provider gives you for obtaining access tokens. Do not include passwords, tokens, or secrets in the address.",
@@ -79,7 +79,7 @@ export function ProfileFields({ draft, editing, disabled, issue, change }: {
 
   return <>
     {fieldLabel("alias", "Alias")}
-    <input {...attrs("alias")} autoComplete="off" spellCheck={false} maxLength={64} readOnly={editing || disabled}
+    <input {...attrs("alias")} autoComplete="off" spellCheck={false} maxLength={255} readOnly={editing || disabled}
       value={draft.alias} onChange={event => change({ ...draft, alias: event.target.value })} />
     {error("alias")}
     <div className="pm-policy-field">

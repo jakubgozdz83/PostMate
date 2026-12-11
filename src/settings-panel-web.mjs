@@ -81,6 +81,8 @@ const connectionAssets = new Map([
   ["/panel-assets/connection.css", [new URL("./panel-connection.css", import.meta.url), "text/css; charset=utf-8"]],
 ]);
 const disallowedEndpoint = "The API endpoint cannot be the PostMate settings panel. Set a different API endpoint.";
+const invalidAlias = "Use 1–255 characters: letters A–Z or a–z, digits, spaces, hyphens, or underscores.";
+const displayedAlias = (name) => `“${escape(name).replaceAll(" ", "&nbsp;<wbr>")}”`;
 const hidden = (name, value) => `<input type="hidden" name="${name}" value="${escape(value)}">`;
 const field = (label, name, initial = "", type = "text") =>
   `<p><label>${label} <input name="${name}" type="${type}" value="${escape(initial)}"></label></p>`;
@@ -226,7 +228,7 @@ function credentialForm(res, mode, ticket, selectedGrant) {
   return page(res, 200, `<h2>${modeLabels.get(mode)}${grant ? ` — ${grant.label}` : ""}</h2>` + form("confirm",
     hidden("ticket", ticket) + hidden("kind", "credential") + hidden("mode", grant?.mode ?? mode) +
     (grant ? hidden("grant", selectedGrant) : "") +
-    field("Alias (enter an existing alias to replace it)", "alias") + fields,
+    field("Alias (enter an existing alias to replace it)", "alias") + `<p>${invalidAlias} Case and spaces are preserved.</p>` + fields,
     "Review credential change"));
 }
 
@@ -252,7 +254,7 @@ function renderSettings(res, { settings, credentialRevisions }, ticket, oauth, i
     field("Allowed response header names (comma-separated)", "allowedResponseHeaders", settings.allowedResponseHeaders.join(", ")),
   "Review settings");
   const profiles = Object.entries(settings.credentials).map(([name, profile]) =>
-    `<li><strong>${escape(name)}</strong>: ${escape(profileSummary(profile))} — credential saved.` +
+    `<li><strong>${displayedAlias(name)}</strong>: ${escape(profileSummary(profile))} — credential saved.` +
     (profile.mode === "oauthAuthorizationCode" && !profile.clientSecret ? "" : form("reveal", hidden("alias", name), "Show")) +
     sessionControls(profile, name, ticket, oauth, credentialRevisions[name]) +
     form("confirm", hidden("ticket", ticket) + hidden("kind", "remove") + hidden("alias", name), "Review removal") + "</li>").join("");
@@ -329,7 +331,7 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
     if (action === "review") {
       const name = params.get("alias");
       const kind = params.get("kind");
-      if (!alias.safeParse(name).success) return json(res, 400, { error: "Use 1–64 lowercase letters, digits or hyphens, starting with a letter.", field: "alias" });
+      if (!alias.safeParse(name).success) return json(res, 400, { error: invalidAlias, field: "alias" });
       const existing = Object.hasOwn(settings.credentials, name) ? settings.credentials[name] : undefined;
       if (kind === "add" || kind === "edit") {
         if (kind === "add" && existing) return json(res, 400, { error: "This alias is already in use. Choose a different alias or edit the existing profile.", field: "alias" });
@@ -364,15 +366,17 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
       else oauth.signOut(name, revision);
       return json(res, 200, { cleanupWarning: false });
     }
-    const next = { ...settings, credentials: { ...settings.credentials } };
+    let credentials;
     if (kind === "remove") {
       if (params.size !== 1) return json(res, 400, { error: "Invalid profile action fields." });
-      delete next.credentials[name];
+      credentials = { ...settings.credentials };
+      delete credentials[name];
     } else {
       const parsed = parseProfileValue(params, metadata);
       if (parsed.error) return json(res, 400, parsed);
-      next.credentials[name] = parsed.data;
+      credentials = { ...settings.credentials, [name]: parsed.data };
     }
+    const next = { ...settings, credentials };
     if (!(await destinationAllowed(next.endpoint))) return json(res, 400, { error: disallowedEndpoint });
     const saved = await store.save(stamp, next, name);
     if (saved === "stale") return json(res, 409, { error: staleEdit });
@@ -505,7 +509,7 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
         if (!oauth || !known || settings.credentials[name].mode !== "oauthAuthorizationCode") return page(res, 404, "Action not available.");
         const profile = settings.credentials[name];
         const ticket = issue({ step: "oauth", stamp, kind, name });
-        const details = kind === "sign-in" ? `<p>Authorize ${escape(name)} at ${escape(new URL(profile.authorizationUrl).origin)} ` +
+        const details = kind === "sign-in" ? `<p>Authorize ${displayedAlias(name)} at ${escape(new URL(profile.authorizationUrl).origin)} ` +
           `using the registered callback ${escape(profile.callbackUrl)}.</p>` : "<p>This only affects this MCP instance. It does not revoke access at the provider.</p>";
         return page(res, 200, details + form("oauth", hidden("ticket", ticket), oauthActions.get(kind)[1]));
       }
@@ -525,11 +529,12 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
         return page(res, 200, `<h2>Previous settings</h2><pre>${escape(safeSummary(settings))}</pre>` +
           `<h2>Proposed settings</h2><pre>${escape(safeSummary(proposed.data))}</pre>` + warning + confirm(ticket));
       }
-      if (!alias.safeParse(name).success || !["credential", "remove"].includes(kind)) return page(res, 400, "Invalid credential alias or action.");
+      if (!["credential", "remove"].includes(kind)) return page(res, 400, "Invalid credential action.");
+      if (!alias.safeParse(name).success) return page(res, 400, `<p>${invalidAlias}</p>`);
       if (kind === "remove") {
         if (!known) return page(res, 404, "Credential not found.");
         const ticket = issue({ step: "save", stamp, kind, name });
-        return page(res, 200, `<p>Remove ${escape(name)} from active settings. Its previous value may remain in history.</p>` + confirm(ticket));
+        return page(res, 200, `<p>Remove ${displayedAlias(name)} from active settings. Its previous value may remain in history.</p>` + confirm(ticket));
       }
       const mode = params.get("mode");
       const grant = grantByMode.get(mode);
@@ -546,7 +551,7 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
       const reviewOAuth = grant ? `<dl>${code}<dt>Access Token URL</dt><dd>${escape(metadata.data.tokenUrl)}</dd>` +
         `<dt>Client ID</dt><dd>${escape(metadata.data.clientId)}</dd><dt>Scope</dt><dd>${escape(metadata.data.scope ?? "Not specified")}</dd>` +
         `<dt>Token endpoint client authentication</dt><dd>${escape(metadata.data.clientAuth ?? "Automatic")}</dd></dl>` : "";
-      return page(res, 200, `<p>${known ? "Replace" : "Add"} ${escape(name)}: ${escape(profileSummary(metadata.data))}.</p>` + reviewOAuth + (legacy ? legacyWarning : "") +
+      return page(res, 200, `<p>${known ? "Replace" : "Add"} ${displayedAlias(name)}: ${escape(profileSummary(metadata.data))}.</p>` + reviewOAuth + (legacy ? legacyWarning : "") +
         (metadata.data.mode === "digest" ? `<p>Legacy MD5 algorithms: ${metadata.data.allowLegacyMd5 ? "enabled (weak)" : "disabled"}.</p>` : "") +
         "<p>Values are stored in plaintext. Anyone who can read settings or history can read them. Replacing a value does not erase it from retained history.</p>" +
         confirm(ticket, fields));
@@ -584,7 +589,7 @@ export function settingsPanelHandler({ state, store, destinationAllowed, oauth }
     if (ticket.kind === "credential") {
       const profile = parseProfileValue(params, ticket.metadata);
       if (profile.error) return page(res, 400, escape(profile.error));
-      next.credentials[ticket.name] = profile.data;
+      next = { ...settings, credentials: { ...settings.credentials, [ticket.name]: profile.data } };
     }
     if (!(await destinationAllowed(next.endpoint))) return page(res, 400, "The API endpoint cannot be the PostMate settings panel. Set a different API endpoint.");
     const saved = await store.save(stamp, next, ticket.name);

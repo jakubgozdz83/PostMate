@@ -13,7 +13,7 @@ Make API requests reusable without making project files a source of permissions 
 
 ## Project-local collections and environments
 
-Store reusable requests, including those prepared from OpenAPI, as JSON or YAML under `collections/`. Resolve `dev`, `staging`, and `prod` variables locally. Keep secret values out of files intended for Git.
+Build on the collection and folder hierarchy introduced in [Phase 8](800_spec-tool-phase-8-openapi-discovery.md#1-create-and-browse-local-collections) rather than adding a second collection model. Support project-local JSON or YAML files under `collections/` for reusable requests, including those prepared from OpenAPI. Resolve `dev`, `staging`, and `prod` variables locally. Project files do not authorize new destinations or select credentials. Keep secret values out of files intended for Git.
 
 ## Discoverable metadata
 

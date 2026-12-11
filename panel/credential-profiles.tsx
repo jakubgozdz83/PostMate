@@ -17,6 +17,7 @@ const route = "/credential-profiles";
 const statusLabels = { "signed-in": "Signed in", "signed-out": "Signed out", pending: "Sign-in pending" };
 const outcome = { add: "Profile added", edit: "Profile replaced", remove: "Profile removed",
   "cancel-sign-in": "Sign-in canceled in this instance", "sign-out": "Signed out in this instance" };
+const displayedAlias = (alias: string) => `“${alias}”`;
 
 export function CredentialProfiles() {
   const [saved, setSaved] = useState<Snapshot | null>(null);
@@ -123,7 +124,7 @@ export function CredentialProfiles() {
       const result = await request<{ cleanupWarning: boolean }>(`${route}/save`, { ...fields, ticket: operation.ticket });
       setReview(null);
       setEditor(null);
-      setNotice({ label: `${outcome[operation.kind]}: ${operation.alias}.`, warning: result.cleanupWarning,
+      setNotice({ label: `${outcome[operation.kind]}: ${displayedAlias(operation.alias)}.`, warning: result.cleanupWarning,
         settings: operation.kind !== "sign-out" && operation.kind !== "cancel-sign-in" });
       await readSaved();
     });
@@ -158,7 +159,7 @@ export function CredentialProfiles() {
           setNotice({ label: "Continue in the new tab, then return here and refresh session status.", warning: false, settings: false });
         }, 0);
       }}>
-      <CardHeading title={`Review sign in: ${review.alias}`} id="profile-review" heading={reviewHeading} />
+      <CardHeading title={`Review sign in: ${displayedAlias(review.alias)}`} id="profile-review" heading={reviewHeading} />
       <p className="pm-wrap">Authorize this profile at {review.provider} with the registered callback {review.callbackUrl}.</p>
       <p className="pm-muted">The session belongs to this MCP instance. Authorization opens in a new tab.</p>
       <input type="hidden" name="ticket" value={review.ticket} />
@@ -166,7 +167,7 @@ export function CredentialProfiles() {
     </form> : <form className="pm-card" method="post" aria-labelledby="profile-review" aria-busy={busy === "saving"}
       onSubmit={event => { event.preventDefault(); confirm(); }}>
       <CardHeading id="profile-review" heading={reviewHeading} title={`${review.kind === "add" ? "Add profile" : review.kind === "edit" ? "Replace profile" :
-        review.kind === "remove" ? "Remove profile" : review.kind === "sign-out" ? "Sign out locally" : "Cancel sign-in"}: ${review.alias}`} />
+        review.kind === "remove" ? "Remove profile" : review.kind === "sign-out" ? "Sign out locally" : "Cancel sign-in"}: ${displayedAlias(review.alias)}`} />
       {(review.kind === "add" || review.kind === "edit") && <>
         <ProfileDiff previous={review.previous} proposed={review.proposed} />
         {review.proposed.mode === "oauthPasswordCredentials" && <LegacyGrantWarning />}
@@ -187,7 +188,7 @@ export function CredentialProfiles() {
       {saved.profiles.some(({ session }) => session === "standalone") && <p className="pm-muted">To sign in or out, ask the AI agent that will use this profile to open the PostMate panel with the <code>settings</code> tool.</p>}
       {!saved.profiles.length && <p>No profiles saved.</p>}
       {saved.profiles.map(profile => <article key={profile.alias} className="pm-profile">
-        <h3>{profile.alias}</h3><p>{modeName(profile.metadata.mode)}</p>
+        <h3>{displayedAlias(profile.alias)}</h3><p>{modeName(profile.metadata.mode)}</p>
         {profile.session === "standalone" ? <p className="pm-muted">Configured. Session controls are unavailable in this panel.</p> :
           profile.session && <p className="pm-status">{statusLabels[profile.session]} in this MCP instance</p>}
         <div className="pm-actions">

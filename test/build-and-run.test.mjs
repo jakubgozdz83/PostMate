@@ -739,6 +739,51 @@ test("Credential Profiles reviews add, replace and remove with protected reveal 
   assert.equal(await client.finish(), "");
 });
 
+test("live credential aliases round-trip through both panels, settings, and MCP without normalization", limitTime, async (t) => {
+  const build = await isolatedBuild(t);
+  const tls = localhostCertificate();
+  const api = await fixture(t, (req, res) => {
+    res.end(req.headers.authorization === "Bearer fixture-expanded-alias" ? "authenticated" : "unexpected");
+  }, tls);
+  const client = await openServer(t, { ...build, env: await trustCertificate(build, tls.cert) });
+  const panel = await panelUrl(client);
+  await saveOrdinary(panel, { endpoint: api.url });
+  const longAlias = "1 Test  API-".padEnd(254, "_") + " ";
+  const store = settingsStore(build.storage);
+  const special = { alias: "__proto__", mode: "digest" };
+  const first = await reviewProfile(panel, { ...special, kind: "add" });
+  assert.equal((await saveProfile(panel, { ticket: first.ticket, username: digestUser.username, value: digestUser.password })).status, 200);
+  const original = await store.read();
+  assert.equal(Object.hasOwn(original.settings.credentials, special.alias), true);
+  assert.equal(Object.hasOwn(original.credentialRevisions, special.alias), true);
+
+  const classic = await formTicket(await fetch(new URL("classic", panel)));
+  const confirmation = await postForm(panel, "confirm", { ticket: classic, kind: "credential", alias: longAlias, mode: "bearer" });
+  assert.equal((await postForm(panel, "save", { ticket: await formTicket(confirmation), value: "fixture-expanded-alias" })).status, 200);
+  assert.equal((await store.read()).credentialRevisions[special.alias], original.credentialRevisions[special.alias]);
+  assert.deepEqual((await listProfiles(client)).profiles, [
+    { alias: longAlias, mode: "bearer" }, { alias: special.alias, mode: "digest" },
+  ]);
+  assert.equal((await selectProfile(client, longAlias)).activeCredentialAlias, longAlias);
+  assert.equal(readResult(await client.call({ method: "GET" })).body, "authenticated");
+  assert.equal(readResult(await client.call({ method: "GET", credentialAlias: longAlias })).body, "authenticated");
+  for (const alias of [longAlias.toLowerCase(), longAlias.trim()]) {
+    readResult(await client.call({ method: "GET", credentialAlias: alias }), "credential_not_found");
+  }
+  const state = await profilesState(panel);
+  for (const alias of ["", longAlias + "x", "Tab\tAlias", "Line\n", "Invalid!"]) {
+    const rejected = await postForm(panel, "credential-profiles/review", { ticket: state.ticket, kind: "add", mode: "bearer", alias });
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).field, "alias");
+  }
+  const one = await reviewProfile(panel, { kind: "add", mode: "bearer", alias: "7" }, state.ticket);
+  assert.equal(one.alias, "7");
+  const removal = await reviewProfile(panel, { kind: "remove", alias: special.alias }, state.ticket);
+  assert.equal((await saveProfile(panel, { ticket: removal.ticket })).status, 200);
+  assert.deepEqual((await listProfiles(client)).profiles, [{ alias: longAlias, mode: "bearer" }]);
+  assert.equal(await client.finish(), "");
+});
+
 test("Connection reviews, confirms and clears endpoints without probing the API or replacing HTTP policies", limitTime, async (t) => {
   const build = await isolatedBuild(t);
   let requests = 0;
@@ -2345,6 +2390,7 @@ test("MCP 2025 initialize followed by tools/list matches Auggie discovery", { ti
   assert.equal(initialized.protocolVersion, legacyProtocolVersion);
   assert.equal(initialized.serverInfo.name, "postmate");
   assert.ok(initialized.capabilities.tools, "Expected the tools capability");
+  assert.match(initialized.instructions, /For http_request: Omit maxResponseBodyBytes by default/);
 
   send({ method: "notifications/initialized" });
   const listed = await request(2, "tools/list", {});
@@ -2760,7 +2806,8 @@ test("counts decompressed bytes and returns only the valid text prefix for limit
     assert.equal(data.headers["set-cookie"].reason, "protected_header");
     assert.equal(data.headers["x-test-id"].reason, "not_allowlisted");
     if (failure === "body_limit_exceeded") {
-      assert.equal(data.error.message, `Response body exceeded the effective limit of ${maxResponseBodyBytes} bytes. ${data.bodyPolicy.hint}`);
+      assert.ok(data.error.message.startsWith(`Response body exceeded the effective limit of ${maxResponseBodyBytes} bytes. ${data.bodyPolicy.hint}`));
+      assert.match(data.error.message, /Do not retry automatically.*write may already have changed state.*user-requested retry.*omitting an earlier lower override.*already used the saved limit/);
     }
   }
   assert.equal(await client.finish(), "");
@@ -2981,9 +3028,14 @@ for (const revision of [modernProtocolVersion, legacyProtocolVersion]) {
     assert.deepEqual(Object.keys(properties).sort(), [
       "body", "credentialAlias", "headers", "maxResponseBodyBytes", "method", "query", "returnResponseHeaderValues", "timeoutMs",
     ]);
-    assert.deepEqual(properties.credentialAlias.anyOf, [{ type: "string", pattern: "^[a-z][a-z0-9-]{0,63}$" }, { type: "null" }]);
+    assert.deepEqual(properties.credentialAlias.anyOf, [{ type: "string", pattern: "^[A-Za-z0-9 _-]{1,255}$" }, { type: "null" }]);
     assert.deepEqual(properties.method.enum, httpMethods);
     assert.equal(properties.maxResponseBodyBytes.maximum, 16_777_216);
+    for (const guidance of [tool.description, properties.maxResponseBodyBytes.description]) {
+      assert.match(guidance, /Omit maxResponseBodyBytes by default.*configured response body limit \(httpBodyLimitBytes\)/);
+      assert.match(guidance, /only when the user explicitly requests a response body limit or asks to retry a call that returned body_limit_exceeded/);
+      assert.match(guidance, /cannot exceed the saved limit/);
+    }
     assert.equal((await httpCall(client, { method: "POST" })).body, "created");
     for (const args of [undefined, {}]) {
       assertInvalidHttp(await httpCall(client, args, "invalid_arguments"), { limit: 1234 });
@@ -3254,7 +3306,7 @@ test("http_request measures decompressed responses and keeps request and respons
     assert.deepEqual(received, Buffer.from(body.data));
     assert.equal(data.bodyPolicy.limitBytes, maxResponseBodyBytes ?? limit);
     assert.equal(data.body, response.slice(0, maxResponseBodyBytes ?? limit));
-    assert.match(data.bodyPolicy.hint, /httpBodyLimitBytes.*1 MiB.*maxResponseBodyBytes can only lower/);
+    assert.match(data.bodyPolicy.hint, /httpBodyLimitBytes.*1 MiB.*Omit maxResponseBodyBytes by default.*cannot exceed the saved limit/);
   }
   assertInvalidHttp(await httpCall(client, { method: "GET", maxResponseBodyBytes: limit + 1 }, "invalid_arguments"), { limit });
   assert.equal(http.requests.length, 14);
@@ -3544,7 +3596,7 @@ test("managed credential preflight preserves error precedence and does not conne
   for (const credentialAlias of Object.keys(profiles)) await check("credential_https_required", { credentialAlias });
   await selectProfile(client, "service");
   await check("credential_https_required", { method: "POST" });
-  for (const credentialAlias of ["Invalid!", "", "a".repeat(65), 0]) await check("invalid_arguments", { credentialAlias });
+  for (const credentialAlias of ["Invalid!", "", "a".repeat(256), "line\n", 0]) await check("invalid_arguments", { credentialAlias });
   await check("invalid_arguments", { credentialAlias: "missing", method: "POST", body: rawBody("a".repeat(1235)) });
   await check("credential_not_found", { credentialAlias: "constructor" });
   assert.equal(plain.connections(), 0);

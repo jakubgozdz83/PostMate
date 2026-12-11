@@ -8,7 +8,7 @@ import { maxHttpBodyBytes } from "./local-settings.js";
 import { reportMcpError, reportStartupError } from "./node-runtime.mjs";
 import { oauthSessions } from "./oauth-client.mjs";
 import { panelDestinationGuard, panelFormDestinationGuard } from "./panel-registry.mjs";
-import { registerHttpHandlers, settingsInstructions } from "./read-tool.js";
+import { registerHttpHandlers, serverInstructions } from "./read-tool.js";
 import { serverConfigSchema } from "./schemas.js";
 import { settingsStore } from "./settings-store.mjs";
 import { stdioInput } from "./stdio-input.mjs";
@@ -35,7 +35,7 @@ async function start() {
     const input = stdioInput(maxBufferSize);
     const transport = new StdioServerTransport(input.stream, undefined, { maxBufferSize });
     serveStdio(() => {
-      const server = new McpServer(serverInfo, { capabilities: { tools: {} }, instructions: settingsInstructions });
+      const server = new McpServer(serverInfo, { capabilities: { tools: {} }, instructions: serverInstructions });
       registerHttpHandlers(server.server, store, panel, allowDestination, oauth);
       return server;
     }, {

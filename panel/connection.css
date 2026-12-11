@@ -117,6 +117,7 @@ body:has(#connection-root .pm-shell) { margin: 0; }
 .pm-profile { display: grid; gap: .65rem; border-top: 1px solid var(--line); padding-top: .85rem; }
 .pm-profile .pm-status { justify-self: start; }
 .pm-profile, .pm-wrap, .pm-card h2 { overflow-wrap: anywhere; }
+.pm-profile h3, #profile-review { white-space: pre-wrap; }
 .pm-field-error { color: var(--error); font-weight: 600; overflow-wrap: anywhere; }
 .pm-actions { display: flex; flex-wrap: wrap; gap: .65rem; }
 .pm-actions button { min-height: 2.75rem; padding: .55rem .9rem; border: 1px solid transparent; border-radius: .55rem; background: var(--accent); color: var(--accent-ink); font: 650 .94rem/1.4 system-ui, sans-serif; cursor: pointer; }

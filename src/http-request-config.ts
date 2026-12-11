@@ -23,6 +23,10 @@ const body = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("raw"), encoding: z.enum(["utf8", "base64"]), data: z.string() }),
 ]);
 
+export const responseLimitInstructions = "Omit maxResponseBodyBytes by default to use the MCP server's configured response body limit (httpBodyLimitBytes). " +
+  "Set it only when the user explicitly requests a response body limit or asks to retry a call that returned body_limit_exceeded. " +
+  "This per-call override cannot exceed the saved limit and does not change the request body limit.";
+
 export const httpRequestSchema = z.strictObject({
   method: z.enum(methods),
   credentialAlias: alias.nullable().describe("Non-secret saved profile alias for this call only. Omit to use this MCP instance's active profile if set, or pass null to send no managed credential.").optional(),
@@ -30,7 +34,7 @@ export const httpRequestSchema = z.strictObject({
   headers: requestHeaders.optional(),
   body: body.describe("Optional request body, only for POST, PUT and PATCH.").optional(),
   timeoutMs: timeoutMs.optional(),
-  maxResponseBodyBytes: bodyBytes.optional(),
+  maxResponseBodyBytes: bodyBytes.describe(responseLimitInstructions).optional(),
   returnResponseHeaderValues: z.boolean().optional(),
 });
 
