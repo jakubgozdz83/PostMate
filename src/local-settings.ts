@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isValidHttpHeader, loopbackCallbackTarget, parseReadEndpoint, urlQueryKeys } from "./node-runtime.mjs";
+import { isValidHttpHeader, loopbackCallbackTarget, parseReadEndpoint, URL, urlQueryKeys } from "./node-runtime.mjs";
 import { timeoutMs } from "./read-config.js";
 import { maxResponseHeaderNameLength, maxResponseHeaderNames, protectedResponseHeaders, responseHeaderNamePattern } from "./response-header-policy.js";
 import { localCaPath } from "./tls-settings.mjs";
@@ -22,18 +22,21 @@ export function aliasRecord<T extends z.ZodType>(value: T) {
     .pipe(z.map(alias, value)).transform((entries) => Object.fromEntries(entries));
 }
 
-const endpoint = z.string().max(8_192).transform((raw, ctx) => {
-  const url = !raw.includes("?") && parseReadEndpoint(raw);
-  if (url) return url;
-  ctx.addIssue({ code: "custom", message: "Expected an HTTP(S) URL without credentials, a query, or a fragment." });
+const baseUrl = z.string().max(8_192).transform((raw, ctx) => {
+  const url = /^https?:\/\/[^/?#@\\]+\/?$/iu.test(raw) && parseReadEndpoint(raw);
+  if (url) return new URL(url).origin;
+  ctx.addIssue({ code: "custom", message: "Expected an HTTP(S) scheme, host, and optional port only." });
   return z.NEVER;
 });
+// Upgraded profiles keep their existing credentials but remain unusable until reviewed locally.
+const destination = { baseUrl: baseUrl.optional() };
+const noAuth = z.strictObject({ mode: z.literal("none"), baseUrl });
 const headerName = z.string().min(1).max(256).refine((name) => isValidHttpHeader(name, ""));
 const secret = z.string().min(1).max(8_192).regex(/^[^\x00-\x1f\x7f]+$/u);
-const bearer = z.strictObject({ mode: z.literal("bearer") });
-const basic = z.strictObject({ mode: z.literal("basic") });
-const apiKey = z.strictObject({ mode: z.literal("apiKey"), headerName });
-const digest = z.strictObject({ mode: z.literal("digest"), allowLegacyMd5: z.boolean().default(false) });
+const bearer = z.strictObject({ mode: z.literal("bearer"), ...destination });
+const basic = z.strictObject({ mode: z.literal("basic"), ...destination });
+const apiKey = z.strictObject({ mode: z.literal("apiKey"), ...destination, headerName });
+const digest = z.strictObject({ mode: z.literal("digest"), ...destination, allowLegacyMd5: z.boolean().default(false) });
 // Fixed provider query parameters are allowed, but must not compete with
 // protocol parameters on either side of a token exchange.
 const oauthParameters = new Set(["grant_type", "client_id", "client_secret", "client_assertion",
@@ -44,7 +47,7 @@ const oauthUrl = z.string().max(8_192).regex(/^https:\/\/[^/?#@]+(?:[/?][^#]*)?$
   .pipe(z.url({ protocol: /^https$/, normalize: true }))
   .refine((url) => urlQueryKeys(url)?.every((key) => !oauthParameters.has(key.toLowerCase())) === true);
 const oauthFields = {
-  tokenUrl: oauthUrl, clientId: secret,
+  ...destination, tokenUrl: oauthUrl, clientId: secret,
   scope: z.string().max(8_192).regex(/^[\x21\x23-\x5b\x5d-\x7e]+(?: [\x21\x23-\x5b\x5d-\x7e]+)*$/).optional(),
 };
 const clientCredentials = z.strictObject({
@@ -63,8 +66,10 @@ const passwordCredentials = z.strictObject({
 const hasMatchingClientAuth = ({ clientAuth, clientSecret }: { clientAuth?: string | undefined; clientSecret?: string | undefined }) =>
   clientAuth === undefined || (clientAuth === "none") === (clientSecret === undefined);
 
-export const credentialMetadata = z.discriminatedUnion("mode", [bearer, basic, apiKey, digest, clientCredentials, authorizationCode, passwordCredentials]);
+export const credentialMetadata = z.discriminatedUnion("mode", [noAuth, bearer, basic, apiKey, digest, clientCredentials, authorizationCode, passwordCredentials])
+  .refine((profile) => profile.mode === "none" || profile.baseUrl?.startsWith("https://") === true, { path: ["baseUrl"] });
 export const credential = z.discriminatedUnion("mode", [
+  noAuth,
   bearer.extend({ token: secret.regex(/^[A-Za-z0-9._~+/-]+=*$/) }),
   basic.extend({ username: secret.regex(/^[^:]+$/u), password: secret }),
   apiKey.extend({ key: secret.refine((key) => isValidHttpHeader("x-api-key", key)) }),
@@ -99,7 +104,6 @@ export function distinctOAuthCallbacks(profiles: Iterable<z.infer<typeof credent
 }
 
 export const ordinarySettings = z.strictObject({
-  endpoint: endpoint.optional(),
   timeoutMs: timeoutMs.default(30_000),
   httpBodyLimitBytes: bodyBytes.default(defaultHttpBodyBytes),
   returnResponseHeaderValues: z.boolean().default(true),
@@ -127,11 +131,13 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 // Only use on persisted JSON. The panel and new writes use the strict schema.
 export const persistedSettingsSchema = z.preprocess((value) => {
-  if (!isRecord(value) || !isRecord(value.credentials)) return value;
-  const credentials = Object.fromEntries(Object.entries(value.credentials).map(([name, profile]) => {
+  if (!isRecord(value)) return value;
+  const { endpoint: _legacyEndpoint, ...settings } = value;
+  if (!isRecord(settings.credentials)) return settings;
+  const credentials = Object.fromEntries(Object.entries(settings.credentials).map(([name, profile]) => {
     if (!isRecord(profile) || !Object.hasOwn(profile, "origin")) return [name, profile];
     const { origin: _legacyOrigin, ...current } = profile;
     return [name, current];
   }));
-  return { ...value, credentials };
+  return { ...settings, credentials };
 }, settingsSchema);

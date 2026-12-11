@@ -7,7 +7,7 @@ date_created: 2026-12-01
 
 **Status:** Implemented and verified in Phase 2; configuration and prototype references below describe the original milestone.
 
-`http_request` is a Model Context Protocol (MCP) tool for sending HTTP requests to the saved API endpoint.
+`http_request` is a Model Context Protocol (MCP) tool for sending HTTP requests to a path on the selected profile's API. See [Phase 9 profile-based HTTP destinations](900_spec-design-phase-9-operation-discovery-and-local-http-history.md#profile-based-http-destinations) for the current destination, migration, and alias rules. Older startup configuration requirements and acceptance criteria below are historical.
 
 [202 — Local settings UI](202_spec-design-local-settings-ui.md) supersedes the original startup settings and discovery behavior here. It retires `prototype_http_get`, rejects configured queries, reads saved settings for each call, and applies the transport formula below to the fixed 16 MiB ceiling. The current HTTP body default is 1 MiB, independent of the transport budget. The HTTP methods, body formats, and response handling still apply.
 
@@ -60,13 +60,14 @@ The SDK's `maxBufferSize` bounds the **serialized bytes buffered on input**. Tha
 
 ### MCP tool input
 
-Advertise a strict input object and validate calls without coercion or partial overrides. `method` is required; all other fields are optional. Reject unknown fields, including `url` and `followRedirects`.
+Advertise a strict input object and validate calls without coercion or partial overrides. `method` and `path` are required; all other fields are optional. Reject unknown fields, including `url` and `followRedirects`.
 
 | Field | Contract |
 | --- | --- |
 | `method` | Exactly `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, or `DELETE`, in uppercase. |
-| `credentialAlias` | Non-secret alias of a saved profile for this call. Omit to use this MCP instance's active alias if set, or pass `null` for No Auth. See [203](203_spec-tool-http-authentication.md) for authentication safeguards and [Phase 6](600_spec-tool-phase-6-active-credential-profiles.md#43-http-credential-selection) for selection rules. |
-| `query` | Array of two-element `[name, value]` string pairs. Preserve the serialized query of the validated startup URL exactly. Append the new pairs in order, using `application/x-www-form-urlencoded` encoding only for those pairs. Do not decode or re-encode the existing query. If `query` is omitted or empty, send the startup URL unchanged. |
+| `path` | Required path starting with one `/` on the profile's origin. Absolute URLs, queries, fragments, and paths that resolve to a different origin are invalid. |
+| `credentialAlias` | Non-secret alias of the saved profile for this call, selecting the destination and authentication. Omit to use this instance's active alias. Select a No Auth profile for calls without managed credentials; `null` is not accepted. |
+| `query` | Array of two-element `[name, value]` string pairs, appended in order using `application/x-www-form-urlencoded` encoding. If omitted or empty, the request has no query. |
 | `headers` | Object mapping HTTP field names to string values. When omitted or empty, send no custom headers. Apply REQ-004 and the body-specific `Content-Type` rules below. |
 | `body` | A strict object selected by `type`. Allowed only for `POST`, `PUT`, and `PATCH`. When omitted, send no body and add no default `Content-Type`. |
 | `timeoutMs` | Integer `1`–`1800000`; built-in default `30000`. |

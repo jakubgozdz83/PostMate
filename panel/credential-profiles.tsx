@@ -141,7 +141,7 @@ export function CredentialProfiles() {
           status={editor.changed && <span className="pm-status">Unsaved changes</span>} />
         <ProfileFields draft={editor.draft} editing={editorKind === "edit"} disabled={locked} issue={issue}
           change={draft => { setEditor({ ...editor, draft, changed: true }); setIssue(null); }} />
-        <p className="pm-warning">Enter new credentials. They are stored in plaintext in local settings and retained history.</p>
+        {editor.draft.mode !== "none" && <p className="pm-warning">Enter new credentials. They are stored in plaintext in local settings and retained history.</p>}
         <CredentialInputs key={editor.draft.mode} metadata={editor.draft} disabled={locked}
           change={() => { if (!editor.changed) setEditor({ ...editor, changed: true }); setIssue(null); }} />
         <div className="pm-actions"><button disabled={locked}>{busy === "reviewing" ? "Checking profile…" : "Review profile"}</button>
@@ -172,7 +172,7 @@ export function CredentialProfiles() {
         <ProfileDiff previous={review.previous} proposed={review.proposed} />
         {review.proposed.mode === "oauthPasswordCredentials" && <LegacyGrantWarning />}
         {review.proposed.mode === "digest" && review.proposed.allowLegacyMd5 && <p className="pm-warning">Legacy MD5 is enabled for this profile.</p>}
-        <p className="pm-warning">Credentials are stored in plaintext in local settings and retained history. Replacing a profile does not erase old values from history.</p>
+        {review.proposed.mode !== "none" && <p className="pm-warning">Calls using this profile can send credentials or access tokens to this API base URL. Verify the destination before saving. Credentials are stored in plaintext in local settings and retained history.</p>}
       </>}
       {review.kind === "remove" && <p>This removes the selected {modeName(review.previous.mode)} profile from active settings. Its credentials may remain in retained history.</p>}
       <p className="pm-muted">{review.kind === "sign-out" || review.kind === "cancel-sign-in"
@@ -189,6 +189,7 @@ export function CredentialProfiles() {
       {!saved.profiles.length && <p>No profiles saved.</p>}
       {saved.profiles.map(profile => <article key={profile.alias} className="pm-profile">
         <h3>{displayedAlias(profile.alias)}</h3><p>{modeName(profile.metadata.mode)}</p>
+        <p className="pm-wrap">{profile.metadata.baseUrl ?? "API base URL not configured. Edit this profile before use."}</p>
         {profile.session === "standalone" ? <p className="pm-muted">Configured. Session controls are unavailable in this panel.</p> :
           profile.session && <p className="pm-status">{statusLabels[profile.session]} in this MCP instance</p>}
         <div className="pm-actions">

@@ -5,7 +5,7 @@ import { TextDecoder } from "node:util";
 
 export { Buffer };
 export { createHash, randomBytes } from "node:crypto";
-export { URL } from "node:url";
+export { URL, URLSearchParams } from "node:url";
 
 export const monotonicNow = () => performance.now();
 

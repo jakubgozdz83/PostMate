@@ -6,6 +6,13 @@ Notable changes to PostMate are recorded here.
 
 ### Added
 
+- Add opt-in local HTTP history with seven-day and 200 MiB retention. Save bounded request and response bytes with known saved and runtime secrets masked before writing. The local panel can enable recording or clear entries after confirmation; MCP cannot read the history.
+- Add `list_collections`, `list_operations`, and `get_operation_details` on both MCP revisions. Browse compact, paginated metadata and inspect inputs by saved operation ID without selecting a profile or sending HTTP. New OpenAPI imports retain bounded summaries and tags; existing collections remain readable.
+- Add a Collections view to the interactive local settings panel. Save new root collections and nested folders in one click and browse the hierarchy across restarts without changing the saved endpoint or credentials.
+- Delete a collection or folder and its contents after confirming the location and affected items. If the subtree changes before confirmation, nothing is deleted.
+- Import local Swagger 2.0 and OpenAPI 3.0–3.2 JSON or YAML directly from each collection or folder using a file picker or drag and drop. Review grouped operations before confirming, then browse their input summaries. Imports add new folders without storing the source file, overwriting earlier entries, resolving external references, or sending requests.
+- Select or drop up to 10 OpenAPI files in one import. Review each file before one confirmation. Each file gets its own folder; if saving stops partway through, the panel reports how many files were saved.
+- Support up to 100 distinct parameters per imported operation. Warn about missing response descriptions, cyclic local references, and repeated operation IDs when operations are still readable. Keep operations distinct by method and path without modifying the source or guessing missing metadata.
 - Add `list_credential_profiles` and `set_active_credential_profile` on both MCP revisions. The default is instance-local, starts unset, and is never written to settings. `http_request` uses it when the alias is omitted; an explicit alias or `null` overrides it for one call. Digest reads authenticated through the active profile can prepare writes for that same profile.
 - Add separate Connection, HTTP Policies, and Credential Profiles views to the local settings panel. Review changes before saving without probing the API. HTTP Policies puts saved values directly in three editor cards and offers searchable response header suggestions, custom names, and a deliberately empty allowlist. Credential Profiles adds mode-specific forms, explicit credential reveal, and instance-local OAuth session controls. The classic forms remain available.
 - Add a TLS settings view with reviewed overrides for Node's extra CA bundle and verification mode, without a restart. OAuth and Digest still require verified HTTPS. Move contextual help to tooltips next to individual settings and simplify the top bar.
@@ -29,6 +36,9 @@ Notable changes to PostMate are recorded here.
 
 ### Changed
 
+- **Breaking:** Replace global Connection settings with a reviewed API base URL on each credential profile. `http_request` requires a `path` and uses an explicit or active profile for both destination and authentication. Save a No Auth profile instead of passing `credentialAlias: null` to HTTP calls. Upgrades retain existing credentials but do not assign them the old destination.
+
+- Show Add folder, Import OpenAPI, and Delete as compact icon buttons with tooltips beside collection and folder names. Import uses the primary color, and Delete uses red. Add a matching Add collection icon by Saved collections to create a top-level collection.
 - Tell AI agents to leave the configured HTTP response body limit in place unless the user requests a per-call limit or a retry after a body-limit failure. Per-call overrides still cannot exceed the saved limit.
 - Allow credential profile aliases of 1–255 ASCII letters, digits, spaces, hyphens, or underscores in the settings panels and MCP tools. Existing aliases remain valid; case and spaces are preserved exactly.
 - Let users enter credentials directly in the interactive Add or Edit profile form. Review still shows only non-secret metadata, and credentials are submitted only on confirmation. Saved credentials are never prefilled.
@@ -49,6 +59,7 @@ Notable changes to PostMate are recorded here.
 
 ### Removed
 
+- Remove **Prepare request** from Collections. Imported operations still show parameters and request body types, but the panel no longer suggests example or generated values.
 - Remove `prototype_http_get` and environment-based PostMate configuration. Use `http_request` with `method: "GET"` and configure the endpoint in the local panel.
 - Remove redirect following from `prototype_http_get`. A `3xx` response is now final, so PostMate never contacts a second URL.
 
@@ -61,6 +72,8 @@ Notable changes to PostMate are recorded here.
 
 ### Verified
 
+- Recorded completion of the Phase 7 manual browser checks in the interactive and classic settings panels.
+- Recorded completion of the Phase 5 roadmap checks for browser usability, local security controls, and compatibility with existing settings and MCP clients.
 - Verified HTTPS launch options and structured HTTP diagnostics on Windows with Node.js 24.14.0: type checking, build, and all 168 smoke tests passed using local fixtures.
 - Verified HTTP authentication on Windows with Node.js 24.14.0: type checking, build, and all 165 smoke tests passed. Local HTTPS tests cover verified TLS, origin binding, literal response redaction, and a settings change during an in-flight handshake.
 - Verified local settings on Windows with Node.js 24.14.0: type checking, build, and all 159 smoke tests passed, including local API calls during panel startup, keep-alive after panel replacement, and a worst-case JSON-escaped 16 MiB request. After making panel verification cancellable on MCP shutdown, type checking, build, and six focused tests passed. A manual endpoint change took effect on the next GET without restarting MCP; remaining browser and target-host checks are pending.

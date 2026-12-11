@@ -1,15 +1,19 @@
 import { ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
 import type { Server, Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { catalogTools, collectionCatalogTools } from "./collection-catalog-tools.js";
+import type { collectionsStore } from "./collections-store.mjs";
 import { credentialProfileTools, listProfilesTool, selectProfileTool } from "./credential-profile-tools.js";
 import { digestRequests } from "./digest-requests.js";
 import { credentialRedaction, managedCredential } from "./http-authentication.js";
 import type { CredentialRedaction } from "./http-authentication.js";
+import { historyEntry } from "./http-history-entry.js";
+import type { httpHistory } from "./http-history.mjs";
 import { readHttp } from "./http-read.mjs";
 import { httpRequestSchema, parseHttpRequestArguments, responseLimitInstructions } from "./http-request-config.js";
 import { prepareHttpRequest } from "./http-request.mjs";
 import { defaultAllowedResponseHeaders, defaultHttpBodyBytes, defaultSettings, isOAuthProfile, protectedResponseHeaders } from "./local-settings.js";
-import { URL, verifyTlsAtStartup } from "./node-runtime.mjs";
+import { URL as NodeURL, verifyTlsAtStartup } from "./node-runtime.mjs";
 import type { oauthSessions } from "./oauth-client.mjs";
 import { validRequestHeaders } from "./read-config.js";
 import type { ReadOptions } from "./read-config.js";
@@ -28,7 +32,7 @@ const bodyLimitRetryHint = "Do not retry automatically; a write may already have
 const timeoutHint = "Change timeoutMs in the PostMate settings panel for new calls, or pass timeoutMs for a single call (1 to 1800000 ms). The built-in default is 30000 ms.";
 const httpTool: Tool = {
   name: "http_request",
-  description: `Send an HTTP request to the saved API endpoint. Writes may change state. Omitting credentialAlias uses this MCP instance's active profile if set, including for writes. Pass null to send no managed credential for one call. Do not include secrets in tool arguments. ${responseLimitInstructions} ${settingsInstructions}`,
+  description: `Send an HTTP request to a path on the selected saved profile's API. Writes may change state. Omitting credentialAlias uses this MCP instance's active profile for both destination and authentication, including for writes. Use a saved No Auth profile for public APIs. Do not include secrets in tool arguments. ${responseLimitInstructions} ${settingsInstructions}`,
   annotations: { readOnlyHint: false },
   inputSchema: z.toJSONSchema(httpRequestSchema, { io: "input" }) as Tool["inputSchema"],
 };
@@ -63,7 +67,7 @@ function publicHeaders(values: [string, string][], enabled: boolean, allowed: Se
 }
 
 type HttpResult = Awaited<ReturnType<typeof readHttp>>;
-type PreflightFailure = "invalid_arguments" | "endpoint_not_configured" | "settings_unavailable" | "endpoint_not_allowed" |
+type PreflightFailure = "invalid_arguments" | "profile_required" | "endpoint_not_configured" | "settings_unavailable" | "endpoint_not_allowed" |
   "credential_not_found" | "credential_https_required" | "credential_header_conflict" | "credential_unusable" |
   "authorization_required" | "token_acquisition_failed" | "digest_challenge_required";
 type Failure = NonNullable<HttpResult["failure"]> | PreflightFailure;
@@ -92,7 +96,8 @@ function toolError(failure: Failure, options: ResultOptions, causeCode?: string)
     invalid_utf8: "The response body is not valid UTF-8.",
     invalid_body_encoding: "The response body cannot be decoded using the declared charset.",
     invalid_arguments: "Invalid arguments for http_request. Check the tool input schema.",
-    endpoint_not_configured: "No HTTP endpoint is configured. Set the API endpoint in the PostMate settings panel.",
+    profile_required: "Select a saved profile by alias for this request or set this MCP instance's active profile.",
+    endpoint_not_configured: "This profile has no API base URL. Review and save it in the PostMate settings panel.",
     settings_unavailable: "PostMate could not read or recover its settings. Open the PostMate settings panel or check access to dist/local-data/.",
     endpoint_not_allowed: "The API endpoint cannot be the PostMate settings panel. Set a different API endpoint in the PostMate settings panel.",
     credential_not_found: "No saved credential matches the selected alias. Check the PostMate settings panel.",
@@ -137,10 +142,13 @@ export function registerHttpHandlers(
   panel: ReturnType<typeof createSettingsPanel>,
   allowDestination: ReturnType<typeof panelDestinationGuard>,
   oauth: ReturnType<typeof oauthSessions>,
+  collections: Pick<ReturnType<typeof collectionsStore>, "read">,
+  history?: ReturnType<typeof httpHistory>,
 ) {
   const profiles = credentialProfileTools(store);
   const digest = digestRequests(store, allowDestination);
-  server.setRequestHandler("tools/list", () => ({ tools: [httpTool, linkTool, listProfilesTool, selectProfileTool] }));
+  const catalog = collectionCatalogTools(collections, store);
+  server.setRequestHandler("tools/list", () => ({ tools: [httpTool, linkTool, listProfilesTool, selectProfileTool, ...catalogTools] }));
   // The SDK validates the MCP envelope; this handler returns structured argument failures.
   server.setRequestHandler("tools/call", async (request, ctx) => {
     const { signal } = ctx.mcpReq;
@@ -156,6 +164,8 @@ export function registerHttpHandlers(
     }
     if (name === listProfilesTool.name) return profiles.list(input, signal);
     if (name === selectProfileTool.name) return profiles.select(input, signal);
+    const readCatalog = catalog.get(name);
+    if (readCatalog) return readCatalog(input, signal);
     if (name !== httpTool.name) {
       throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Unknown tool");
     }
@@ -163,7 +173,7 @@ export function registerHttpHandlers(
     const loaded = await store.recover();
     signal.throwIfAborted();
     const settings = loaded.kind === "ok" ? loaded.settings : defaultSettings();
-    const { endpoint, httpBodyLimitBytes, timeoutMs, returnResponseHeaderValues, tlsExtraCaCerts, tlsRejectUnauthorized } = settings;
+    const { httpBodyLimitBytes, timeoutMs, returnResponseHeaderValues, tlsExtraCaCerts, tlsRejectUnauthorized } = settings;
     const httpDefaults = { timeoutMs, returnResponseHeaderValues, maxResponseBodyBytes: httpBodyLimitBytes };
     const allowedHeaders = new Set<string>(settings.allowedResponseHeaders);
     if (loaded.kind !== "ok") return toolResult(httpDefaults, allowedHeaders, "settings_unavailable");
@@ -171,13 +181,23 @@ export function registerHttpHandlers(
     digest.prune(loaded.credentialRevisions);
     let redaction = credentialRedaction(settings.credentials);
     const fail = (kind: PreflightFailure) => toolResult(httpDefaults, allowedHeaders, kind, redaction);
-    if (endpoint === undefined) {
-      return fail("endpoint_not_configured");
-    }
-
     const args = parseHttpRequestArguments(input, httpBodyLimitBytes);
-    const outgoing = args && prepareHttpRequest(endpoint, args, httpBodyLimitBytes);
-    if (!args || !outgoing) return fail("invalid_arguments");
+    if (!args) return fail("invalid_arguments");
+    const alias = args.credentialAlias ?? activeAlias;
+    if (alias === null) return fail("profile_required");
+    const profile = Object.hasOwn(settings.credentials, alias) ? settings.credentials[alias] : undefined;
+    if (!profile) return fail("credential_not_found");
+    if (!profile.baseUrl) return fail("endpoint_not_configured");
+    const target = new NodeURL(args.path, profile.baseUrl);
+    if (target.origin !== profile.baseUrl || target.pathname.startsWith("//")) return fail("invalid_arguments");
+    const endpoint = target.href;
+    const outgoing = prepareHttpRequest(target.pathname, args, httpBodyLimitBytes);
+    if (!outgoing) return fail("invalid_arguments");
+    const historyState = await history?.state();
+    signal.throwIfAborted();
+    const recording = history && historyState?.kind === "ok" && historyState.enabled && historyState.revision
+      ? historyEntry(history, historyState.revision, settings.credentials, () => oauth.credentialLiterals()) : undefined;
+    const exchange = <T>(request: () => Promise<T>) => recording ? recording.run(request) : request();
 
     const options = {
       headers: outgoing.headers,
@@ -187,18 +207,16 @@ export function registerHttpHandlers(
     };
     let expiresAt: number | undefined;
     let authorizedUntil: number | undefined;
-    const alias = args.credentialAlias === undefined ? activeAlias : args.credentialAlias;
-    if (alias !== null) {
-      const profile = Object.hasOwn(settings.credentials, alias) ? settings.credentials[alias] : undefined;
-      if (!profile) return fail("credential_not_found");
-      if (new URL(endpoint).protocol !== "https:") return fail("credential_https_required");
+    let runtimeLiterals: string[] | undefined;
+    if (profile.mode !== "none") {
+      if (target.protocol !== "https:") return fail("credential_https_required");
       const name = profile.mode === "apiKey" ? profile.headerName : "Authorization";
       const containsHeader = (headers: Record<string, string> = {}) => Object.keys(headers).some((key) => key.toLowerCase() === name.toLowerCase());
       if (containsHeader(args.headers)) return fail("credential_header_conflict");
       if (containsHeader(outgoing.headers)) return fail("credential_unusable");
       if (profile.mode === "digest") {
-        const result = await digest.request(alias, loaded.credentialRevisions[alias], profile, endpoint, options, signal, outgoing.wire,
-          (literals) => literals.length ? credentialRedaction(settings.credentials, literals) : redaction, tlsExtraCaCerts);
+        const result = await exchange(() => digest.request(alias, loaded.credentialRevisions[alias], profile, endpoint, options, signal, outgoing.wire,
+          (literals) => literals.length ? credentialRedaction(settings.credentials, literals) : redaction, tlsExtraCaCerts, recording?.capture));
         const { response } = result;
         if (typeof response === "string") return fail(response);
         if (response.failure === "endpoint_not_allowed" || response.failure === "digest_challenge_required") return fail(response.failure);
@@ -210,6 +228,7 @@ export function registerHttpHandlers(
         options.headers = { ...outgoing.headers, [name]: authorization.value };
         expiresAt = authorization.deadline;
         authorizedUntil = authorization.expiresAt;
+        runtimeLiterals = authorization.literals;
         redaction = credentialRedaction(settings.credentials, authorization.literals);
       } else {
         const { value } = managedCredential(profile);
@@ -217,11 +236,12 @@ export function registerHttpHandlers(
         options.headers = { ...outgoing.headers, [name]: value };
       }
     }
-    const response = await readHttp(endpoint, options, signal, outgoing.wire, allowDestination, {
+    const response = await exchange(() => readHttp(endpoint, options, signal, outgoing.wire, allowDestination, {
       matchesCredential: redaction?.matches, verifyTls: expiresAt !== undefined || (tlsRejectUnauthorized ?? verifyTlsAtStartup),
       extraCaPath: tlsExtraCaCerts,
-      requireHttps: alias !== null, expiresAt, authorizedUntil,
-    });
+      requireHttps: profile.mode !== "none", expiresAt, authorizedUntil,
+      onExchange: recording && ((captured) => recording.capture(captured, runtimeLiterals)),
+    }));
     if (response.failure === "endpoint_not_allowed" || response.failure === "token_acquisition_failed") return fail(response.failure);
     return toolResult(options, allowedHeaders, response, redaction);
   });

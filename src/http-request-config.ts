@@ -29,8 +29,10 @@ export const responseLimitInstructions = "Omit maxResponseBodyBytes by default t
 
 export const httpRequestSchema = z.strictObject({
   method: z.enum(methods),
-  credentialAlias: alias.nullable().describe("Non-secret saved profile alias for this call only. Omit to use this MCP instance's active profile if set, or pass null to send no managed credential.").optional(),
-  query: pairs.describe("Query pairs appended to the configured URL in order.").optional(),
+  path: z.string().max(8_192).regex(/^\/(?!\/)[^?#\\\s\x00-\x1f\x7f]*$/u)
+    .describe("Path on the selected profile's API, starting with one slash. Pass query parameters separately."),
+  credentialAlias: alias.describe("Saved profile alias for the destination and authentication. Omit to use this MCP instance's active profile. For public APIs use a No Auth profile.").optional(),
+  query: pairs.describe("Query pairs appended to the request path in order.").optional(),
   headers: requestHeaders.optional(),
   body: body.describe("Optional request body, only for POST, PUT and PATCH.").optional(),
   timeoutMs: timeoutMs.optional(),

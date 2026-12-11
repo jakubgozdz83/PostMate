@@ -31,7 +31,16 @@ export async function atomicWrite(directory, name, data) {
   try {
     try { await handle.writeFile(data, "utf8"); await handle.sync(); }
     finally { await handle.close(); }
-    await rename(temp, join(directory, name));
+    const target = join(directory, name);
+    // On Windows a concurrent reader of the destination (such as another
+    // lock contender) can briefly prevent replacement. Retry only the rename.
+    for (let retry = 0; ; retry++) {
+      try { await rename(temp, target); break; }
+      catch (error) {
+        if (process.platform !== "win32" || error.code !== "EPERM" || retry === 4) throw error;
+        await sleep(15 * (retry + 1));
+      }
+    }
   } finally { await removeOptional(temp); }
   await syncDirectory(directory);
 }

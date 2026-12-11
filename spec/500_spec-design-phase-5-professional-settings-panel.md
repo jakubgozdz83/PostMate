@@ -5,7 +5,7 @@ date_created: 2026-12-09
 
 # Phase 5: Professional Settings Panel
 
-**Status:** Implemented; manual browser and accessibility acceptance is pending (§6.1).
+**Status:** Implemented; the Phase 5 roadmap verification was reported complete (§6.1).
 
 ## 1. Purpose and scope
 
@@ -83,6 +83,8 @@ Use the existing Node.js smoke suite and isolated loopback fixtures for section 
 
 ### 6.1 Browser acceptance checklist
 
+**Verification status:** Browser usability, local security controls, and compatibility with existing settings and MCP clients were reported verified. Browser and assistive technology versions and individual checklist results are not recorded here.
+
 Use a disposable build so test saves do not change real settings or history. After `npm run build`, copy the files directly under `dist/` into a new sibling directory such as `dist-acceptance/`, **without** copying `local-data/`. Start it with `node dist-acceptance/index.js --settings`. For an embedded panel, use that same test entry point in a separate MCP connection and call `settings`. Use synthetic aliases, credentials, and `https://example.test` destinations. Do not record credentials, panel URLs, or OAuth handoff links in the results.
 
 | Check | What to verify |
@@ -96,7 +98,7 @@ Use a disposable build so test saves do not change real settings or history. Aft
 | Delayed save (AC-006) | With network throttling enabled in the browser, confirm a save and try to activate confirmation again before it returns. Check visible progress, exactly one POST to the section's save route, and a result message in the same section. |
 | Stale tab and local assets (AC-003, AC-005) | Review a change in one tab, save a different change in another, then confirm the stale review. The panel asks to reload and does not overwrite the newer change. Check that regular panel views load resources only from the panel origin. |
 
-Record the date, browser and version, assistive technology and version, and a result for each check (pass, fail, or not run). Keep browser acceptance pending until the checks pass.
+For a detailed acceptance record, capture the date, browser and version, assistive technology and version, and a result for each check (pass, fail, or not run).
 
 ## 7. Rationale and trade-offs
 

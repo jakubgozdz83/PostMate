@@ -1,6 +1,7 @@
 import { coversDigestTarget, digestAuthorization, selectDigestChallenge } from "./digest-auth.js";
 import type { DigestChallenge } from "./digest-auth.js";
 import { readHttp } from "./http-read.mjs";
+import type { CapturedExchange } from "./http-read.mjs";
 import type { CredentialRedaction } from "./http-authentication.js";
 import type { DigestProfile } from "./local-settings.js";
 import { monotonicNow, randomBytes, URL, waitForSignal } from "./node-runtime.mjs";
@@ -24,7 +25,8 @@ export function digestRequests(store: ReturnType<typeof settingsStore>, allowDes
 
   async function request(name: string, revision: string | undefined, profile: DigestProfile, endpoint: string,
     options: Parameters<typeof readHttp>[1], signal: Parameters<typeof readHttp>[2], wire: Parameters<typeof readHttp>[3],
-    redact: (literals: string[]) => CredentialRedaction | undefined, extraCaPath: string | undefined) {
+    redact: (literals: string[]) => CredentialRedaction | undefined, extraCaPath: string | undefined,
+    capture?: (exchange: CapturedExchange, literals?: string[]) => void) {
     let redaction = redact([]);
     if (!revision) return { response: "credential_unusable" as const, redaction };
     const start = monotonicNow();
@@ -78,9 +80,10 @@ export function digestRequests(store: ReturnType<typeof settingsStore>, allowDes
       redaction = redact(signed.literals);
       const response = await readHttp(endpoint, { ...options, headers: { ...options.headers, Authorization: signed.value } }, signal, wire, allowDestination, {
         ...policy, matchesCredential: redaction?.matches,
+        onExchange: capture && ((exchange) => capture(exchange, signed.literals)),
         beforeRequest: async (requestSignal) => {
           const latest = await waitForSignal(store.read(), requestSignal);
-          return latest.kind === "ok" && latest.credentialRevisions[name] === revision && latest.settings.endpoint === endpoint &&
+          return latest.kind === "ok" && latest.credentialRevisions[name] === revision && latest.settings.credentials[name]?.baseUrl === origin &&
             active() && stillUsable() && usable(selected);
         },
         onHeaders: (incoming) => { if (incoming.statusCode === 401) rejectNonce(selected); },
@@ -102,6 +105,7 @@ export function digestRequests(store: ReturnType<typeof settingsStore>, allowDes
     let next: { selected: Learned; signed: Authorization } | undefined;
     const probe = await readHttp(endpoint, options, signal, wire, allowDestination, {
       ...policy, matchesCredential: redaction?.matches,
+      onExchange: capture,
       onHeaders: (incoming) => {
         if (incoming.statusCode !== 401 || !active()) return;
         const challenge = selectDigestChallenge(incoming.headersDistinct["www-authenticate"] ?? [], origin, wire.path, profile.allowLegacyMd5);

@@ -5,7 +5,7 @@ date_created: 2026-12-10
 
 # Phase 7: Origin-Agnostic Credential Profiles
 
-**Status:** Implemented; manual browser verification pending.
+**Status:** Implemented; manual browser verification was reported complete for both panel variants (§7).
 
 ## 1. Purpose and scope
 
@@ -63,6 +63,6 @@ Treat `origin` as a legacy field only when decoding persisted settings: normaliz
 
 Automated verification on Windows with Node.js 24.14.0: typecheck, build, and all 200 tests passed on rerun. The first full run had one intermittent failure in the interrupted-save replay test; that test passed in isolation and on the full rerun.
 
-## 7. Manual browser verification pending
+## 7. Manual browser verification
 
-In the interactive panel and at `/classic`, add and replace a profile without an origin field. Verify that the review shows applicable OAuth URLs but does not prefill saved secrets. Change the saved HTTPS endpoint and verify the credential-use warning is visible before confirmation. Automated tests cover the panel routes, classic HTML, and the built interactive assets, but do not exercise these steps in a browser.
+Manual browser verification was reported complete for the interactive panel and `/classic` (AC-006). The checklist covers adding and replacing a profile without an origin field, checking applicable OAuth URLs and the absence of prefilled secrets in review, and seeing the credential-use warning before confirming a change to the saved HTTPS endpoint. Automated tests cover the panel routes, classic HTML, and the built interactive assets separately.

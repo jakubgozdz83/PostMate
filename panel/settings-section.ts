@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 export type Issue = { message: string; field?: string; reload?: boolean };
-type Review<Value> = { previous: Value; proposed: Value; ticket: string };
+type Review<Value, Previous> = { previous: Previous; proposed: Value; ticket: string };
 type Config<State, Value, Draft> = {
   route: string;
   toDraft: (state: State) => Draft;
@@ -14,20 +14,22 @@ export class RequestFailure extends Error {
   constructor(readonly status: number, message: string, readonly field?: string) { super(message); }
 }
 
-export async function request<T>(path: string, fields?: Record<string, string>, signal?: AbortSignal): Promise<T> {
+export async function request<T>(path: string, fields?: Record<string, string>, signal?: AbortSignal, file?: File): Promise<T> {
+  const dataFields = fields && new URLSearchParams(fields);
   const reply = await fetch(path, {
     cache: "no-store", redirect: "error", signal,
-    ...(fields && { method: "POST", body: new URLSearchParams(fields) }),
+    ...(dataFields && { method: "POST", body: file ?? dataFields,
+      headers: file && { "Content-Type": "application/octet-stream", "X-PostMate-OpenAPI": dataFields.toString() } }),
   });
   const data = await reply.json() as T & { error?: string; field?: string };
   if (!reply.ok) throw new RequestFailure(reply.status, data.error ?? "The local panel could not complete the request.", data.field);
   return data;
 }
 
-export function useSettingsSection<State, Value, Draft>(config: Config<State, Value, Draft>) {
+export function useSettingsSection<State, Value, Draft, Previous = Value>(config: Config<State, Value, Draft>) {
   const [saved, setSaved] = useState<(State & { ticket: string }) | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [review, setReview] = useState<Review<Value> | null>(null);
+  const [review, setReview] = useState<Review<Value, Previous> | null>(null);
   const [issue, setIssue] = useState<Issue | null>(null);
   const [notice, setNotice] = useState<{ warning: boolean } | null>(null);
   const [busy, setBusy] = useState<"loading" | "reviewing" | "saving" | null>("loading");
@@ -83,20 +85,41 @@ export function useSettingsSection<State, Value, Draft>(config: Config<State, Va
     setDraft(saved && config.toDraft(saved));
   }
 
-  async function reviewChanges() {
+  async function persist(ticket: string) {
+    const result = await request<{ cleanupWarning: boolean }>(`${config.route}/save`, { ticket });
+    setReview(null);
+    setNotice({ warning: result.cleanupWarning });
+    await readSaved();
+  }
+
+  function reportSaveFailure(error: unknown) {
+    const blocked = error instanceof RequestFailure && error.status === 400;
+    setReview(null);
+    setIssue({ field: blocked ? error.field : undefined, reload: !blocked, message: error instanceof RequestFailure ? error.message :
+      "Could not confirm the save. Reload saved settings to check what was committed." });
+  }
+
+  async function submitChanges(saveImmediately: boolean) {
     if (!saved || !draft || !dirty || issue?.reload || submitting.current) return;
     const invalid = config.validate?.(draft);
     if (invalid) { setIssue(invalid); return; }
     submitting.current = true;
-    setBusy("reviewing");
+    setBusy(saveImmediately ? "saving" : "reviewing");
     setIssue(null);
+    let writing = false;
     try {
-      const reviewed = await request<Review<Value>>(`${config.route}/review`, { ...config.toFields(draft), ticket: saved.ticket });
-      setDraft(config.fromReview(reviewed.proposed));
-      setReview(reviewed);
+      const reviewed = await request<Review<Value, Previous>>(`${config.route}/review`, { ...config.toFields(draft), ticket: saved.ticket });
+      if (saveImmediately) {
+        writing = true;
+        await persist(reviewed.ticket);
+      } else {
+        setDraft(config.fromReview(reviewed.proposed));
+        setReview(reviewed);
+      }
     } catch (error) {
-      setIssue(error instanceof RequestFailure ? { message: error.message, field: error.field,
-        reload: error.status === 409 || error.status === 503 } : { message: "Could not review this change. Your draft was not saved." });
+      if (writing) reportSaveFailure(error);
+      else setIssue(error instanceof RequestFailure ? { message: error.message, field: error.field,
+        reload: error.status === 409 || error.status === 503 } : { message: "Could not validate this change. Your draft was not saved." });
     } finally {
       submitting.current = false;
       setBusy(null);
@@ -109,20 +132,15 @@ export function useSettingsSection<State, Value, Draft>(config: Config<State, Va
     setBusy("saving");
     setIssue(null);
     try {
-      const result = await request<{ cleanupWarning: boolean }>(`${config.route}/save`, { ticket: review.ticket });
-      setReview(null);
-      setNotice({ warning: result.cleanupWarning });
-      await readSaved();
+      await persist(review.ticket);
     } catch (error) {
-      const blocked = error instanceof RequestFailure && error.status === 400;
-      setReview(null);
-      setIssue({ field: blocked ? error.field : undefined, reload: !blocked, message: error instanceof RequestFailure ? error.message :
-        "Could not confirm the save. Reload saved settings to check what was committed." });
+      reportSaveFailure(error);
     } finally {
       submitting.current = false;
       setBusy(null);
     }
   }
 
-  return { saved, draft, review, issue, notice, busy, dirty, reload, change, back, discard, reviewChanges, save };
+  return { saved, draft, review, issue, notice, busy, dirty, reload, change, back, discard,
+    reviewChanges: () => submitChanges(false), saveChanges: () => submitChanges(true), save };
 }

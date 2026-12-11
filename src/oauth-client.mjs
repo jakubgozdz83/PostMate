@@ -156,7 +156,7 @@ export function oauthSessions(store, allowDestination, allowEndpoint) {
       const profile = snapshot.settings.credentials[name];
       const currentProfile = async (current, signal) => {
         if (revisionAt(current, name) !== revision) return false;
-        const endpoint = current.settings.endpoint;
+        const endpoint = current.settings.credentials[name]?.baseUrl;
         return !!endpoint && new URL(endpoint).protocol === "https:" && await waitFor(allowEndpoint(endpoint), signal);
       };
       if (profile.mode !== "oauthAuthorizationCode" || !await currentProfile(snapshot, controller.signal) || !active()) return;
@@ -281,6 +281,9 @@ export function oauthSessions(store, allowDestination, allowEndpoint) {
   }
 
   return { acquire, beginSignIn, prune,
+    credentialLiterals() {
+      return [...entries.values()].flatMap(({ token }) => token ? [...token.literals, ...(token.signInLiterals ?? [])] : []);
+    },
     status(name, revision) {
       const entry = entries.get(name);
       if (entry?.revision !== revision || !entry) return "signed-out";

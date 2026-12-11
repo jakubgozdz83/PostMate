@@ -5,12 +5,12 @@ export const grantNames = { oauthAuthorizationCode: "Authorization Code", oauthC
   oauthPasswordCredentials: "Password Credentials" } as const;
 const grantValues = { oauthAuthorizationCode: "authorization_code", oauthClientCredentials: "client_credentials",
   oauthPasswordCredentials: "password" } as const;
-const modeNames = { bearer: "Bearer Token", basic: "Basic Auth", apiKey: "Header API key", digest: "Digest Auth" } as const;
+const modeNames = { none: "No Auth", bearer: "Bearer Token", basic: "Basic Auth", apiKey: "Header API key", digest: "Digest Auth" } as const;
 type GrantMode = keyof typeof grantNames;
 export type Mode = keyof typeof modeNames | GrantMode;
 export const isOAuth = (mode: Mode): mode is GrantMode => Object.hasOwn(grantNames, mode);
 export const modeName = (mode: Mode) => isOAuth(mode) ? `OAuth 2.0 — ${grantNames[mode]}` : modeNames[mode];
-const labels = { headerName: "Header name (API key only)", allowLegacyMd5: "Allow legacy MD5 algorithms",
+const labels = { baseUrl: "API base URL", headerName: "Header name (API key only)", allowLegacyMd5: "Allow legacy MD5 algorithms",
   tokenUrl: "Access Token URL", clientId: "Client ID", scope: "Scope", clientAuth: "Token endpoint client authentication",
   authorizationUrl: "Authorization URL", callbackUrl: "Callback URL", stateContext: "State", legacyOptIn: "Enable this legacy grant for this profile" };
 type Field = keyof typeof labels;
@@ -18,10 +18,10 @@ export type Metadata = { mode: Mode } & Partial<Record<Field, string | boolean>>
 export type Draft = { alias: string; mode: Mode } & Partial<Record<Field, string>>;
 
 function fields(mode: Mode): Field[] {
-  if (mode === "apiKey") return ["headerName"];
-  if (mode === "digest") return ["allowLegacyMd5"];
-  if (!isOAuth(mode)) return [];
-  return [...(mode === "oauthAuthorizationCode" ? ["callbackUrl", "authorizationUrl"] as const : []),
+  if (mode === "apiKey") return ["baseUrl", "headerName"];
+  if (mode === "digest") return ["baseUrl", "allowLegacyMd5"];
+  if (!isOAuth(mode)) return ["baseUrl"];
+  return ["baseUrl", ...(mode === "oauthAuthorizationCode" ? ["callbackUrl", "authorizationUrl"] as const : []),
     "tokenUrl", "clientId", "scope", "clientAuth", ...(mode === "oauthAuthorizationCode" ? ["stateContext"] as const : []),
     ...(mode === "oauthPasswordCredentials" ? ["legacyOptIn"] as const : [])];
 }
@@ -54,6 +54,7 @@ export function ProfileFields({ draft, editing, disabled, issue, change }: {
   const hints: Partial<Record<string, string>> = {
     alias: editing ? "This name identifies the saved profile and cannot be changed here."
       : "Use 1–255 characters: letters A–Z or a–z, digits, spaces, hyphens, or underscores. Case and spaces are preserved.",
+    baseUrl: "Enter the scheme, host, and optional port only, without a path, query, fragment, or login. HTTPS is required except for No Auth.",
     headerName: "Enter the header name your API expects for its key, such as X-API-Key. Enter the key itself in the separate API key field.",
     authorizationUrl: "Enter the HTTPS address your provider gives you for the browser sign-in step. Do not include passwords, tokens, or secrets in the address.",
     tokenUrl: "Enter the HTTPS address your provider gives you for obtaining access tokens. Do not include passwords, tokens, or secrets in the address.",
@@ -73,7 +74,7 @@ export function ProfileFields({ draft, editing, disabled, issue, change }: {
   }
   const error = (key: string) => issue?.field === key && <p id={`${profileFieldId(key)}-error`} role="alert" className="pm-field-error">{issue.message}</p>;
   const mode = draft.mode;
-  const placeholders: Partial<Record<Field, string>> = { callbackUrl: "http://127.0.0.1:8765/callback",
+  const placeholders: Partial<Record<Field, string>> = { baseUrl: "https://api.example.com:8443", callbackUrl: "http://127.0.0.1:8765/callback",
     authorizationUrl: "https://identity.example.com/authorize", tokenUrl: "https://identity.example.com/token", headerName: "X-API-Key" };
   const switchMode = (mode: Mode) => change(profileDraft(draft.alias, mode, draft));
 
@@ -127,9 +128,9 @@ export function ProfileDiff({ previous, proposed }: { previous: Metadata | null;
     return typeof value === "boolean" ? value ? "Enabled" : "Disabled" : value || "Not specified";
   };
   const changed = [...keys].filter(key => shown(previous, key) !== shown(proposed, key));
-  const destinations = fields(proposed.mode).filter(key => key === "tokenUrl" || key === "authorizationUrl" || key === "callbackUrl");
+  const destinations = fields(proposed.mode).filter(key => key === "baseUrl" || key === "tokenUrl" || key === "authorizationUrl" || key === "callbackUrl");
   return <>
-    {!changed.length && <p>No profile details changed. Saving still replaces the credential.</p>}
+    {!changed.length && <p>No profile details changed.{proposed.mode !== "none" && " Saving still replaces the credential."}</p>}
     {destinations.some(key => !changed.includes(key)) && <dl>
       {destinations.filter(key => !changed.includes(key)).map(key => <div key={key}>
         <dt>{labels[key]} (unchanged)</dt><dd className="pm-wrap">{shown(proposed, key)}</dd>
@@ -145,6 +146,7 @@ export function ProfileDiff({ previous, proposed }: { previous: Metadata | null;
 
 export function CredentialInputs({ metadata, disabled, change }: { metadata: Metadata; disabled: boolean; change: () => void }) {
   const mode = metadata.mode;
+  if (mode === "none") return null;
   const legacy = mode === "oauthPasswordCredentials";
   const pair = mode === "basic" || mode === "digest";
   const label = mode === "bearer" ? "Token" : isOAuth(mode) ? "Client Secret" : "API key";

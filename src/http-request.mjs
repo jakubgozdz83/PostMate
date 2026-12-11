@@ -32,16 +32,6 @@ function form(pairs) {
   return new URLSearchParams(pairs).toString();
 }
 
-function requestTarget(endpoint, pairs) {
-  const delimiter = endpoint.indexOf("?");
-  const query = delimiter < 0 ? "" : endpoint.slice(delimiter);
-  // URL.search cannot distinguish a dangling '?' from an absent query.
-  const target = new URL(endpoint).pathname + query;
-  if (!pairs?.length) return target;
-  const separator = delimiter < 0 ? "?" : query === "?" || query.endsWith("&") ? "" : "&";
-  return target + separator + form(pairs);
-}
-
 function newBoundary() {
   return `postmate-${randomBytes(18).toString("hex")}`;
 }
@@ -88,11 +78,11 @@ function encodeBody(body, limit) {
 }
 
 /**
- * @param {string} endpoint
+ * @param {string} pathname Resolved pathname on the selected profile's origin.
  * @param {import("./http-request-config.js").HttpRequestArguments} args
  * @param {number} limit
  */
-export function prepareHttpRequest(endpoint, args, limit) {
+export function prepareHttpRequest(pathname, args, limit) {
   const headers = { ...args.headers };
   let bytes;
   try {
@@ -105,7 +95,8 @@ export function prepareHttpRequest(endpoint, args, limit) {
       if (!customType) headers["Content-Type"] = encoded.contentType;
     }
     if (args.supportsBody) headers["Content-Length"] = String(bytes?.length ?? 0);
-    return { headers, wire: { method: args.method, path: requestTarget(endpoint, args.query), body: bytes } };
+    const path = args.query?.length ? `${pathname}?${form(args.query)}` : pathname;
+    return { headers, wire: { method: args.method, path, body: bytes } };
   } catch (error) {
     // Encoding can hit a Node.js string limit even when the serialized input fits.
     if (error instanceof RangeError) return undefined;

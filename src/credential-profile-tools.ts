@@ -17,7 +17,7 @@ export const listProfilesTool: Tool = {
 
 export const selectProfileTool: Tool = {
   name: "set_active_credential_profile",
-  description: "Set or clear the active credential alias in this MCP instance only. This changes future requests that omit the alias, including writes, and resets on restart. Use only when the user explicitly asks to set or clear the default. This does not replace host approval controls.",
+  description: "Set or clear the active profile alias in this MCP instance only. This changes both the destination and authentication for future requests that omit the alias, including writes, and resets on restart. Use only when the user explicitly asks to set or clear the default. This does not replace host approval controls.",
   annotations: { readOnlyHint: false },
   inputSchema: z.toJSONSchema(selectionSchema, { io: "input" }) as Tool["inputSchema"],
 };

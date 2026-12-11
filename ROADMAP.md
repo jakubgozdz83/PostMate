@@ -1,4 +1,4 @@
-## 🗺️ Roadmap
+## 🗺️ Roadmap v.1.0
 
 PostMate is a local-first Model Context Protocol (MCP) server that turns your AI agent into a full-featured HTTP & API client directly inside your chat workflow.
 
@@ -57,10 +57,10 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 
 - [x] Organize endpoint and HTTP policy settings into accessible, responsive forms with clear validation and save feedback
 - [x] Improve credential profile management and OAuth sign-in status using the Phase 4 field labels
-- [ ] Verify browser usability, local security controls, and compatibility with existing settings and MCP clients
+- [x] Verify browser usability, local security controls, and compatibility with existing settings and MCP clients
 - [x] Rename the settings-link tool to `settings`. Keep the same input and result, update direct callers to the new name, and reconnect clients after upgrading.
 
-**Progress:** Connection, HTTP Policies, Credential Profiles, and TLS have separate review and confirmation flows. The classic panel remains available. Browser accessibility and usability checks are still pending.
+**Progress:** Connection, HTTP Policies, Credential Profiles, and TLS have separate review and confirmation flows. The classic panel remains available.
 
 **Exit criterion:** Users can configure an endpoint, manage profiles, and update HTTP policies in the local browser. Saved changes apply without an MCP restart, and existing security boundaries remain in place.
 
@@ -82,29 +82,28 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 
 - [x] Remove the profile origin field and support legacy settings and recovery
 - [x] Remove the per-profile origin check; keep HTTPS mandatory and preserve OAuth and Digest safeguards
-- [ ] Finish [manual browser verification](spec/700_spec-tool-phase-7-origin-agnostic-credential-profiles.md#7-manual-browser-verification-pending) of both updated panels; automated panel coverage and documentation are in place
+- [x] Finish [manual browser verification](spec/700_spec-tool-phase-7-origin-agnostic-credential-profiles.md#7-manual-browser-verification) of both updated panels; automated panel coverage and documentation are in place
 
 **Exit criterion:** The same saved profile can be used with a different allowed HTTPS endpoint without editing the profile. Managed HTTP requests remain blocked, and a Digest write still requires an authenticated read at its own origin.
 
 ### Phase 8: OpenAPI Discovery 🧠
-*Build a local collection hierarchy first, then use API descriptions to organize operations and prepare requests, not to grant access.*
+*Build a local collection hierarchy first, then use API descriptions to organize and browse operations, not to grant access.*
 
 [Phase 8 specification](spec/800_spec-tool-phase-8-openapi-discovery.md)
 
-- [ ] Create and browse persistent root collections and nested folders in the local settings panel
-- [ ] Import and validate local specs into a selected collection or folder
-- [ ] Prepare payloads and parameters
-- [ ] Extend import after the local flow is working (follow-up; does not block Phase 9)
+- [x] Create and browse persistent root collections and nested folders in the local settings panel
+- [x] Improve local OpenAPI compatibility: tolerate missing response descriptions and support up to 100 parameters per operation
+- [x] Import and validate local specs into a selected collection or folder
+- [x] Handle cyclic local references without guessing missing operation metadata
 
-### Phase 9: Local-First Collections, Environments & Export 📂
-*Make API requests reusable without making project files a source of permissions or secrets.*
+### Phase 9: Operation Discovery & Local HTTP History 📂
+*Help agents find the right operation, send requests to the selected profile's API, and keep a redacted local history.*
 
-[Phase 9 specification](spec/900_spec-data-phase-9-local-first-collections-environments-and-export.md)
+[Phase 9 specification](spec/900_spec-design-phase-9-operation-discovery-and-local-http-history.md)
 
-- [ ] Extend the Phase 8 collection hierarchy with project-local files and environments
-- [ ] Expose discoverable metadata
-- [ ] Export collections and requests
-- [ ] Add in-memory history and caching
+- [x] Replace Connection with a base URL on each profile and build `http_request` destinations from that URL and a relative path in the same release
+- [x] Expose compact operation discovery and details through read-only MCP tools
+- [x] Persist request and response history under `local-data/` with known secrets redacted and no MCP access
 
 ### Phase 10: Request Chaining, Assertions & Session State ⚡
 *Support multi-step API workflows without returning server-side session values to the model.*
@@ -114,10 +113,3 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 - [ ] Add response assertions
 - [ ] Chain requests with scoped state
 - [ ] Keep cookie-based sessions across tool calls
-
-### Phase 11: GraphQL Support
-*Build on the HTTP client to support GraphQL.*
-
-[Phase 11 specification](spec/1100_spec-tool-phase-11-graphql-support.md)
-
-- [ ] Support queries, mutations, and schema introspection

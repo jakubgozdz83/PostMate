@@ -9,7 +9,7 @@ import { socketHostname, waitForSignal } from "./node-runtime.mjs";
 import { contentDecoders, decodePartial, textDecoder } from "./read-encoding.mjs";
 import { caForConnection } from "./tls-settings.mjs";
 
-function startRequest(url, headers, signal, wire, socket) {
+function startRequest(url, headers, signal, wire, socket, capture) {
   const send = url.protocol === "https:" ? httpsRequest : httpRequest;
   const { promise, resolve, reject } = Promise.withResolvers();
   let upload;
@@ -29,6 +29,7 @@ function startRequest(url, headers, signal, wire, socket) {
   request.once("close", () => reject(new Error("HTTP request closed")));
 
   const body = wire?.body;
+  let flushed = 0;
   if (body?.length) {
     let offset = 0;
     upload = () => {
@@ -38,7 +39,7 @@ function startRequest(url, headers, signal, wire, socket) {
         const end = Math.min(offset + 64 * 1024, body.length);
         const chunk = body.subarray(offset, end);
         offset = end;
-        if (!request.write(chunk)) {
+        if (!request.write(chunk, capture ? (error) => { if (!error) flushed = end; } : undefined)) {
           request.once("drain", upload);
           return;
         }
@@ -49,7 +50,23 @@ function startRequest(url, headers, signal, wire, socket) {
   } else {
     request.end();
   }
-  return { request, response: promise };
+  return { request, response: promise, flushed: () => request.writableFinished ? body?.length ?? 0 : flushed };
+}
+
+/** @typedef {{request: {method: string, url: string, headers: [string, string][] | null, body: Uint8Array | null, bodyComplete: boolean},
+ * response: {status: number | null, headers: [string, string][], body: Uint8Array | null, bodyComplete: boolean,
+ * encodedBody?: Uint8Array, encodedComplete: boolean, contentDecoded: boolean} | null,
+ * failure: ReadFailure | "cancelled" | null}} CapturedExchange */
+
+function rawRequestHeaders(request) {
+  if (!request?.headersSent) return null;
+  return request.getRawHeaderNames().flatMap((name) => [].concat(request.getHeader(name)).map((value) => [name, String(value)]));
+}
+
+function rawResponseHeaders(response) {
+  const headers = [];
+  for (let i = 0; i < response.rawHeaders.length; i += 2) headers.push([response.rawHeaders[i], response.rawHeaders[i + 1]]);
+  return headers;
 }
 
 function firstFieldValues(rawHeaders) {
@@ -100,11 +117,12 @@ function hasNoBody(code, response) {
  * @param {(address: string, port: number, signal: AbortSignal) => Promise<boolean>} allowDestination
  * @param {{matchesCredential?: (text: string) => boolean, verifyTls?: boolean, requireHttps?: boolean, extraCaPath?: string,
  * expiresAt?: number, authorizedUntil?: number, maxWireBodyBytes?: number,
+ * onExchange?: (exchange: CapturedExchange) => void,
  * beforeRequest?: (signal: AbortSignal) => Promise<boolean>, onHeaders?: (response: import('node:http').IncomingMessage) => boolean | void}} [policy]
  * @returns {Promise<{code: number | null, headerValues: [string, string][] | null, body: string | null, responseTimeMs: number, failure: ReadFailure | null, causeCode?: string}>}
  */
 export async function readHttp(endpoint, options, hostSignal, wire, allowDestination, policy = {}) {
-  const { matchesCredential, verifyTls = true, requireHttps = false } = policy;
+  const { matchesCredential, verifyTls = true, requireHttps = false, onExchange } = policy;
   hostSignal.throwIfAborted();
   const url = new URL(endpoint);
   const deadline = new AbortController();
@@ -121,8 +139,15 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
   let headerValues = null;
   const chunks = [];
   let length = 0;
+  const encodedChunks = [];
+  let encodedLength = 0;
+  let encodedComplete = false;
+  let encodedTruncated = false;
+  let contentDecoded = false;
   let exceeded = false;
   let decoder;
+  let bodyComplete = false;
+  let outcome = null;
   // The catch below reads the last phase reached, including when an await rejects.
   /** @type {Parameters<typeof transportFailure>[0]} */
   let phase = "connect";
@@ -139,6 +164,7 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
    * @param {string} [causeCode]
    */
   function finish(failure, body = null, stopped = performance.now(), causeCode) {
+    outcome = failure;
     // The SDK suppresses responses (including errors) for an aborted MCP request.
     hostSignal.throwIfAborted();
     return { code, headerValues, body, responseTimeMs: stopped - start, failure, causeCode };
@@ -182,7 +208,7 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
     }
     // noinspection JSUnusedAssignment
     phase = "exchange";
-    exchange = startRequest(url, options.headers, signal, wire, tlsSocket ?? socket);
+    exchange = startRequest(url, options.headers, signal, wire, tlsSocket ?? socket, !!onExchange);
     response = await exchange.response;
     // noinspection JSUnusedAssignment
     phase = "read";
@@ -198,6 +224,7 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
     code = response.statusCode;
     headerValues = responseHeaders(response, firstValues, omitted);
     if (wire?.method === "HEAD" || hasNoBody(code, response)) {
+      bodyComplete = true;
       checkDeadline();
       return finish(null, "");
     }
@@ -210,6 +237,19 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
     if (!decoder) return finish("unsupported_charset");
     checkDeadline();
 
+    contentDecoded = factories.length > 0;
+    const captureStages = onExchange && contentDecoded ? [async function* (source) {
+      for await (const chunk of source) {
+        const remaining = options.maxResponseBodyBytes - encodedLength;
+        if (remaining > 0) {
+          encodedChunks.push(chunk.subarray(0, remaining));
+          encodedLength += Math.min(remaining, chunk.length);
+        }
+        if (chunk.length > remaining) encodedTruncated = true;
+        yield chunk;
+      }
+      encodedComplete = !encodedTruncated;
+    }] : [];
     const wireStages = policy.maxWireBodyBytes === undefined ? [] : [async function* (source) {
       let bytes = 0;
       for await (const chunk of source) {
@@ -222,7 +262,7 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
         yield chunk;
       }
     }];
-    await pipeline(response, ...wireStages, ...factories.map((factory) => factory()), async (source) => {
+    await pipeline(response, ...wireStages, ...captureStages, ...factories.map((factory) => factory()), async (source) => {
       for await (const chunk of source) {
         checkDeadline();
         const remaining = options.maxResponseBodyBytes - length;
@@ -236,6 +276,7 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
         length += chunk.length;
       }
     }, { signal });
+    bodyComplete = true;
     checkDeadline();
     const stopped = performance.now();
     const bytes = Buffer.concat(chunks, length);
@@ -260,5 +301,19 @@ export async function readHttp(endpoint, options, hostSignal, wire, allowDestina
     exchange?.request.destroy();
     tlsSocket?.destroy();
     socket?.destroy();
+    if (onExchange && wire) {
+      const headers = rawRequestHeaders(exchange?.request);
+      const flushed = exchange?.flushed() ?? 0;
+      const expected = wire.body?.byteLength ?? 0;
+      const requestComplete = headers !== null && flushed === expected;
+      onExchange({
+        request: { method: wire.method, url: url.origin + wire.path, headers, bodyComplete: requestComplete,
+          body: flushed || requestComplete ? wire.body?.subarray(0, flushed) ?? Buffer.alloc(0) : null },
+        response: response ? { status: response.statusCode ?? null, headers: rawResponseHeaders(response), bodyComplete,
+          body: length || bodyComplete ? Buffer.concat(chunks, length) : null,
+          ...(encodedLength && { encodedBody: Buffer.concat(encodedChunks, encodedLength) }), encodedComplete, contentDecoded } : null,
+        failure: hostSignal.aborted ? "cancelled" : outcome,
+      });
+    }
   }
 }
