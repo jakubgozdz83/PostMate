@@ -106,10 +106,11 @@ PostMate is a local-first Model Context Protocol (MCP) server that turns your AI
 - [x] Persist request and response history under `local-data/` with known secrets redacted and no MCP access
 
 ### Phase 10: Request Chaining, Assertions & Session State ⚡
-*Support multi-step API workflows without returning server-side session values to the model.*
+*Support multi-step API workflows without returning server-side session values to the model*
 
 [Phase 10 specification](spec/1000_spec-design-phase-10-request-chaining-assertions-and-session-state.md)
 
 - [ ] Add response assertions
 - [ ] Chain requests with scoped state
 - [ ] Keep cookie-based sessions across tool calls
+
